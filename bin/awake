@@ -18,6 +18,7 @@ PAUSED="$AWAKE_HOME/paused"
 PMSET="${AWAKE_PMSET:-/usr/bin/pmset}"
 SUDO="${AWAKE_SUDO-sudo -n}"
 AWAKE_TTL_MIN=45
+SELF="${BASH_SOURCE[0]}"
 # shellcheck source=/dev/null
 [ -f "$AWAKE_HOME/config" ] && . "$AWAKE_HOME/config"
 
@@ -46,14 +47,54 @@ sanitize() {
   printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'
 }
 
-# Walk up the process tree to the agent binary (claude / codex) that ran this hook.
+# Process names (lowercased basename) of the program that runs each tool's hooks.
+agent_pattern() {
+  case "$1" in
+    claude) echo 'claude*' ;;
+    codex) echo 'codex*' ;;
+    devin) echo 'devin*' ;;
+    antigravity) echo 'agy*|antigravity*|language_server*' ;;
+    cursor) echo 'cursor*|grok*' ;;
+    windsurf) echo 'windsurf*|language_server*' ;;
+    # The editor's extension host: Code / Cursor / Windsurf / Antigravity Helper (Plugin).
+    cline) echo '*helper (plugin)' ;;
+    *) echo "$1*" ;;
+  esac
+}
+
+# Hosts that also run the hooks in ~/.claude/settings.json (Devin, Cursor) have
+# their own integration. A claude/codex hook running under one of them is skipped,
+# so the session isn't locked twice.
+FOREIGN_HOSTS='devin*|cursor*|grok*|windsurf*|agy*|antigravity*'
+
+# name_matches NAME 'glob1|glob2': true if NAME matches one of the globs. (A `|`
+# inside a variable is literal in `case`, so split it here.)
+name_matches() {
+  local name=$1 glob globs
+  IFS='|' read -r -a globs <<<"$2"
+  for glob in "${globs[@]}"; do
+    # shellcheck disable=SC2254 # the patterns are meant to glob
+    case "$name" in $glob) return 0 ;; esac
+  done
+  return 1
+}
+
+# Walk up the process tree to the agent that ran this hook. Prints its pid, 0 when
+# none is found, or "foreign" when a host from FOREIGN_HOSTS comes first.
 agent_pid() {
-  local pid=$PPID comm ppid
+  local tool=$1 pid=$PPID comm ppid name pattern
+  pattern=$(agent_pattern "$tool")
   while [ "$pid" -gt 1 ]; do
     read -r ppid comm < <(ps -o ppid= -o comm= -p "$pid" 2>/dev/null) || break
-    case "$(basename "$comm" | tr '[:upper:]' '[:lower:]')" in
-      claude* | codex*) echo "$pid"; return ;;
-    esac
+    name=$(basename "$comm" | tr '[:upper:]' '[:lower:]')
+    if name_matches "$name" "$pattern"; then
+      echo "$pid"
+      return
+    fi
+    if { [ "$tool" = claude ] || [ "$tool" = codex ]; } && name_matches "$name" "$FOREIGN_HOSTS"; then
+      echo foreign
+      return
+    fi
     pid=$ppid
   done
   echo 0
@@ -107,14 +148,19 @@ apply() {
   fi
 }
 
+# cmd_on ID PID [held] [TRANSCRIPT]: "held" locks have no heartbeat and live
+# exactly as long as PID (awake run), so the sweep's TTL skips them. TRANSCRIPT is
+# the agent's session log, checked by the sweep for a turn that ended without a
+# stop hook.
 cmd_on() {
   local id pid transcript
   id=$(sanitize "${1:-manual}")
   pid="${2:-0}"
-  transcript="${3:-}"
+  transcript="${4:-}"
   lock_mutex
   [ -f "$LOCKS/$id" ] || log "on  $id (pid $pid)"
   printf 'pid=%s\nsince=%s\ntranscript=%s\n' "$pid" "$(date +%s)" "$transcript" >"$LOCKS/$id"
+  [ "${3:-}" = held ] && echo held=1 >>"$LOCKS/$id"
   apply
 }
 
@@ -160,12 +206,35 @@ cmd_sweep() {
     elif [ -n "$transcript" ] && turn_ended "$transcript" "$mtime"; then
       log "sweep $id (turn ended without a stop hook)"
       rm -f "$f"
-    elif [ $((now - mtime)) -gt $((AWAKE_TTL_MIN * 60)) ]; then
+    elif [ $((now - mtime)) -gt $((AWAKE_TTL_MIN * 60)) ] && ! grep -q '^held=1' "$f"; then
       log "sweep $id (no heartbeat for ${AWAKE_TTL_MIN}m)"
       rm -f "$f"
     fi
   done
   apply
+}
+
+# Hold a lock while a command runs, for agents without hooks (Warp) or any long job.
+# The lock carries this shell's pid, so a killed run is swept too.
+cmd_run() {
+  local id status
+  [ $# -gt 0 ] || { echo "usage: awake run [--id NAME] -- COMMAND [ARGS...]" >&2; exit 1; }
+  id="run-$$"
+  if [ "$1" = --id ]; then
+    id=$(sanitize "${2:-run}")-$$
+    shift 2
+  fi
+  [ "${1:-}" = -- ] && shift
+  [ $# -gt 0 ] || { echo "usage: awake run [--id NAME] -- COMMAND [ARGS...]" >&2; exit 1; }
+  # Separate processes: each frees the mutex on its own exit. (In bash 3.2 a
+  # subshell started from an EXIT trap never runs its own EXIT trap.)
+  "$SELF" on "$id" $$ held
+  trap '"$SELF" off "$id"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  "$@"
+  status=$?
+  exit "$status"
 }
 
 # Parse "30", "30m", "2h" into minutes; prints nothing on bad input.
@@ -225,23 +294,59 @@ cmd_status() {
 
 cmd_reset() {
   lock_mutex
-  rm -f "$LOCKS"/*
+  rm -f "${LOCKS:?}"/*
   log "reset"
   apply
 }
 
-# Hook entry point: `awake hook <claude|codex> <on|off>`, hook JSON on stdin.
-# Never prints and always exits 0, so it can't block or break the agent.
+# Top-level string field of a JSON object, parsed by macOS's plutil. Prints nothing
+# when the field is missing or the input isn't JSON.
+json_str() {
+  printf '%s' "$2" | /usr/bin/plutil -extract "$1" raw -o - -- - 2>/dev/null
+}
+
+# The JSON field that names the session, per tool.
+session_key() {
+  case "$1" in
+    antigravity) echo conversationId ;;
+    cursor) echo conversation_id ;;
+    windsurf) echo trajectory_id ;;
+    cline) echo taskId ;;
+    *) echo session_id ;;
+  esac
+}
+
+# What a hook prints back. Most agents accept no output; some want JSON.
+hook_reply() {
+  case "$1" in
+    antigravity) echo '{}' ;;
+    cline) echo '{"cancel":false}' ;;
+    cursor)
+      if [ "$(json_str hook_event_name "$2")" = beforeSubmitPrompt ]; then
+        echo '{"continue":true}'
+      else
+        echo '{}'
+      fi
+      ;;
+  esac
+}
+
+# Hook entry point: `awake hook TOOL on|off`, hook JSON on stdin.
+# Prints only the reply the agent expects, always exits 0, so it can't block or
+# break the agent.
 cmd_hook() {
-  local tool action input sid transcript
-  tool=$1
+  local tool action input sid pid
+  tool=$(sanitize "$1")
   action=$2
-  input=$(cat)
-  sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+  input=$3
+  sid=$(json_str "$(session_key "$tool")" "$input")
+  [ -n "$sid" ] || sid=$(json_str session_id "$input")
   [ -n "$sid" ] || sid=unknown
-  transcript=$(printf '%s' "$input" | sed -n 's/.*"transcript_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
   case "$action" in
-    on) cmd_on "$tool-$sid" "$(agent_pid)" "$transcript" ;;
+    on)
+      pid=$(agent_pid "$tool")
+      [ "$pid" = foreign ] || cmd_on "$tool-$sid" "$pid" "" "$(json_str transcript_path "$input")"
+      ;;
     off) cmd_off "$tool-$sid" ;;
   esac
 }
@@ -276,6 +381,9 @@ usage: awake status           show sleep state and locks
        awake on [id] [pid]    hold a lock (default id: manual, never swept);
                               with a pid, the lock dies with that process
        awake off [id]         release a lock
+       awake run [--id NAME] -- CMD
+                              hold a lock while CMD runs (agents without hooks,
+                              like Warp, or any long job)
        awake pause [30m|2h]   stop keeping the Mac awake (locks are still tracked);
                               without a duration, until 'awake resume'
        awake resume           end the pause
@@ -289,9 +397,10 @@ EOF
 }
 
 case "${1:-}" in
-  on) cmd_on "${2:-}" "${3:-0}" ;;
+  on) cmd_on "${2:-}" "${3:-0}" "${4:-}" ;;
   off) cmd_off "${2:-}" ;;
   sweep) cmd_sweep ;;
+  run) shift; cmd_run "$@" ;;
   status) cmd_status ;;
   pause) cmd_pause "${2:-}" ;;
   resume) cmd_resume ;;
@@ -300,6 +409,13 @@ case "${1:-}" in
   uninstall) exec "$(repo_root)/uninstall.sh" ;;
   version | --version | -v) cmd_version ;;
   help | --help | -h) usage ;;
-  hook) cmd_hook "${2:-}" "${3:-}" >/dev/null 2>&1; exit 0 ;;
+  hook)
+    input=$(cat)
+    # A plain subshell, not a pipeline: bash 3.2 skips the EXIT trap (which frees
+    # the mutex) in a pipeline's subshell.
+    (cmd_hook "${2:-}" "${3:-}" "$input") >/dev/null 2>&1
+    hook_reply "${2:-}" "$input"
+    exit 0
+    ;;
   *) usage; exit 1 ;;
 esac

@@ -7,10 +7,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 LABEL="local.agent-awake"
 
-[ -f "$HOME/.claude/settings.json" ] &&
-  osascript -l JavaScript "$ROOT/scripts/hooks.js" remove claude "$HOME/.claude/settings.json" ""
-[ -f "$HOME/.codex/hooks.json" ] &&
-  osascript -l JavaScript "$ROOT/scripts/hooks.js" remove codex "$HOME/.codex/hooks.json" ""
+BIN="$ROOT/bin/awake"
+# shellcheck source=scripts/agents.sh
+. "$ROOT/scripts/agents.sh"
+for agent in $AGENTS; do
+  agent_uninstall "$agent" || echo "Could not remove the $(agent_label "$agent") hooks; remove them by hand." >&2
+done
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"

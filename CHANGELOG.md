@@ -6,6 +6,16 @@ All notable changes are listed here. The format follows
 
 ## Unreleased
 
+- Support for Antigravity (CLI, app, IDE), Cursor (IDE and CLI), Windsurf Cascade,
+  Devin Local / Devin CLI, Cline (VS Code extension and CLI), pi and OpenCode (V1
+  and V2)
+- `awake run -- <command>` holds a lock while a command runs, for agents without
+  hooks such as Warp
+- A Claude Code hook that runs inside Devin or Cursor is skipped, so the session
+  isn't counted twice
+- Hook commands end in `|| true`, so a broken or missing `awake` can never block an
+  agent (run `awake update` to get the new commands)
+
 ## 0.1.2
 
 - Release the Claude Code lock when an API error (lost connection, rate limit) ends the turn
