@@ -294,7 +294,7 @@ cmd_status() {
 
 cmd_reset() {
   lock_mutex
-  rm -f "$LOCKS"/*
+  rm -f "${LOCKS:?}"/*
   log "reset"
   apply
 }
