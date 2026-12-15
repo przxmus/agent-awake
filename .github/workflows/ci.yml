@@ -19,7 +19,7 @@ jobs:
         run: command -v shellcheck || brew install shellcheck
 
       - name: shellcheck
-        run: shellcheck bin/awake install.sh uninstall.sh tests/run.sh
+        run: shellcheck -x bin/awake install.sh uninstall.sh scripts/agents.sh tests/run.sh
 
       - name: Tests
         run: tests/run.sh

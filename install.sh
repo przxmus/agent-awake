@@ -65,6 +65,11 @@ else
 fi
 
 echo "==> launchd: sweep stale locks every minute"
+xml_escape() {
+  local s=${1//&/&amp;}
+  s=${s//</&lt;}
+  printf '%s' "${s//>/&gt;}"
+}
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.agent-awake"
 cat >"$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -72,37 +77,37 @@ cat >"$PLIST" <<EOF
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$BIN</string><string>sweep</string></array>
+  <key>ProgramArguments</key><array><string>$(xml_escape "$BIN")</string><string>sweep</string></array>
   <key>StartInterval</key><integer>60</integer>
   <key>RunAtLoad</key><true/>
-  <key>StandardErrorPath</key><string>$HOME/.agent-awake/launchd.err</string>
+  <key>StandardErrorPath</key><string>$(xml_escape "$HOME")/.agent-awake/launchd.err</string>
 </dict>
 </plist>
 EOF
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
-if [ -d "$HOME/.claude" ] || command -v claude >/dev/null; then
-  echo "==> hooks: Claude Code (~/.claude/settings.json)"
-  osascript -l JavaScript "$ROOT/scripts/hooks.js" add claude "$HOME/.claude/settings.json" "$BIN"
-else
-  echo "==> hooks: Claude Code not found, skipped"
-fi
-
-if [ -d "$HOME/.codex" ] || command -v codex >/dev/null; then
-  echo "==> hooks: Codex (~/.codex/hooks.json)"
-  osascript -l JavaScript "$ROOT/scripts/hooks.js" add codex "$HOME/.codex/hooks.json" "$BIN"
-else
-  echo "==> hooks: Codex not found, skipped"
-fi
+# shellcheck source=scripts/agents.sh
+. "$ROOT/scripts/agents.sh"
+for agent in $AGENTS; do
+  if agent_present "$agent"; then
+    echo "==> hooks: $(agent_label "$agent") ($(agent_target "$agent" | sed "s#^$HOME#~#"))"
+    agent_install "$agent" || echo "    failed; the rest of the install continues"
+  else
+    echo "==> hooks: $(agent_label "$agent") not found, skipped"
+  fi
+done
 
 cat <<EOF
 
 Done. Next steps:
-  1. Restart running Claude Code sessions so they load the hooks.
+  1. Restart running agents so they load the hooks (Claude Code, Antigravity,
+     Cursor, Windsurf, Devin, VS Code with Cline, pi, OpenCode, Cline CLI).
   2. Codex: run /hooks in Codex CLI once and trust the new hooks,
      then quit (Cmd+Q) and reopen the Codex / ChatGPT app.
-  3. Check it works: start a prompt and run 'awake status'.
+  3. Warp's own agent has no hooks. Run it as 'awake run -- <command>', or use
+     Claude Code, Codex or another supported agent inside Warp.
+  4. Check it works: start a prompt and run 'awake status'.
 
 Update later with 'awake update', remove with 'awake uninstall'.
 EOF

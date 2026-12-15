@@ -24,8 +24,12 @@ about keeping it small, safe and easy to install.
 - **Keep sudo narrow.** The sudoers rule covers `pmset disablesleep 0` and
   `pmset disablesleep 1` and nothing else. A PR that needs more root access needs a
   very good reason.
-- **Don't break user configs.** Changes to `~/.claude/settings.json` or
-  `~/.codex/hooks.json` must keep every setting and hook that isn't ours.
+- **Don't break user configs.** Changes to any agent config (`~/.claude/settings.json`,
+  `~/.codex/hooks.json`, `~/.cursor/hooks.json` and the rest in `scripts/agents.sh`)
+  must keep every setting and hook that isn't ours. Hook scripts and plugin files
+  awake writes carry the `agent-awake:managed` marker; never touch a file without it.
+- **Never gate an action.** Use hooks that can't approve or block a tool call, and
+  reply with the agent's no-op answer.
 - **Tests never touch the real Mac.** Use the fake pmset in `tests/run.sh`.
 
 ## Development
@@ -35,7 +39,7 @@ git clone https://github.com/przxmus/agent-awake.git
 cd agent-awake
 ./install.sh          # optional: installs hooks pointing at your clone
 tests/run.sh
-shellcheck bin/awake install.sh uninstall.sh tests/run.sh
+shellcheck -x bin/awake install.sh uninstall.sh scripts/agents.sh tests/run.sh
 ```
 
 Add a test to `tests/run.sh` for every behavior change and every bug fix.

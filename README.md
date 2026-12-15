@@ -4,25 +4,48 @@ Keep your Mac awake while AI coding agents work, even with the lid closed in a
 backpack. Once every agent is done and waiting for you, sleep comes back on so the
 laptop doesn't cook itself.
 
-It works across several agents at once. Run three Claude Code sessions and two Codex
-threads, and sleep stays disabled until the last one finishes.
+It works across several agents at once. Run three Claude Code sessions, two Codex
+threads and a Cursor agent, and sleep stays disabled until the last one finishes.
 
 Supported agents:
 
-- Claude Code (CLI, and the Code tab in the Claude desktop app)
-- Codex (CLI, and the Codex / ChatGPT desktop app)
+| Agent | Covers | Integration |
+|---|---|---|
+| Claude Code | CLI, Code tab in the Claude desktop app | hooks in `~/.claude/settings.json` |
+| Codex | CLI, Codex / ChatGPT desktop app | hooks in `~/.codex/hooks.json` |
+| Antigravity | `agy` CLI, desktop app, IDE | hooks in `~/.gemini/config/hooks.json` |
+| Cursor | IDE agent, `cursor-agent` CLI | hooks in `~/.cursor/hooks.json` |
+| Windsurf | Cascade | hooks in `~/.codeium/windsurf/hooks.json` |
+| Devin Local / Devin CLI | the Windsurf successor in Devin Desktop | hooks in `~/.config/devin/config.json` |
+| Cline | VS Code extension (also in Cursor, Windsurf, Antigravity) | hook scripts in `~/Documents/Cline/Hooks/` |
+| Cline CLI | `cline` v3 | plugin in `~/.cline/plugins/` |
+| pi | `pi` coding agent | extension in `~/.pi/agent/extensions/` |
+| OpenCode | CLI/TUI and desktop app, V1 and V2 | plugin in `~/.config/opencode/plugins/` |
+| Warp | Warp's own agent | no hooks exist; see [Warp](#warp) |
 
 macOS only.
 
 ## How it works
 
 Each working agent session holds a lock file in `~/.agent-awake/locks/`. Agent hooks
-create and remove the locks:
+and plugins create and remove the locks:
 
 | Agent | Takes the lock (heartbeat) | Releases the lock |
 |---|---|---|
 | Claude Code | `UserPromptSubmit`, `PreToolUse` | `Stop`, `StopFailure`, `SessionEnd` |
 | Codex | `UserPromptSubmit`, `PreToolUse` | `Stop`, `Interrupt`, `SessionEnd` |
+| Antigravity | `PreInvocation` (before every model call) | `Stop` |
+| Cursor | `beforeSubmitPrompt`, `postToolUse` | `stop`, `sessionEnd` |
+| Windsurf | `pre_user_prompt`, `post_read_code`, `post_write_code`, `post_run_command`, `post_mcp_tool_use` | `post_cascade_response` |
+| Devin | `UserPromptSubmit`, `PreToolUse` | `Stop`, `SessionEnd` |
+| Cline | `TaskStart`, `TaskResume`, `UserPromptSubmit`, `PreToolUse` | `TaskComplete`, `TaskCancel` |
+| Cline CLI | `beforeRun`, `beforeTool` | `afterRun`, session dispose |
+| pi | `agent_start`, `tool_call` | `agent_settled`, `session_shutdown` |
+| OpenCode | prompt, before each tool, session busy | session idle, failed, interrupted, deleted; plugin unload |
+
+Hooks that could gate an action (Cursor's `preToolUse`, Antigravity's
+`PreToolUse`) are left out on purpose, so awake can never approve or block a tool
+call. It only answers with the no-op reply each agent expects.
 
 Claude Code fires `StopFailure` instead of `Stop` when an API error (lost connection,
 rate limit, overload) ends the turn, so the lock goes away then too. Codex has no
@@ -51,7 +74,8 @@ sudoers rule (see below).
 ## Requirements
 
 - macOS (tested on macOS 26)
-- Claude Code and/or Codex with hooks support (Codex CLI 0.160 or newer)
+- At least one supported agent with hooks support (for example Codex CLI 0.160 or
+  newer, Cursor 1.7 or newer, Windsurf 1.12 or newer, Cline extension 3.36 or newer)
 - An admin account, to install the sudoers rule once
 
 ## Install
@@ -78,18 +102,26 @@ The installer is safe to run again and does the following:
 2. Installs `/etc/sudoers.d/agent-awake` if `sudo pmset disablesleep` still asks for
    a password. sudo asks for your password once here.
 3. Installs and starts the launchd job `local.agent-awake`.
-4. Adds hooks to `~/.claude/settings.json` and `~/.codex/hooks.json`, keeping your
-   other settings and hooks. It skips an agent that isn't installed.
+4. Adds hooks or a plugin for every supported agent it finds (see the table above),
+   keeping your other settings and hooks. It skips an agent that isn't installed,
+   and never overwrites a hook script or plugin file that it didn't write.
 
 Then finish the setup by hand:
 
-1. Restart running Claude Code sessions.
+1. Restart running agents so they load the hooks: Claude Code, Antigravity, Cursor,
+   Windsurf, Devin, VS Code (or another editor) with Cline, pi, OpenCode and the
+   Cline CLI. Cursor usually picks up `hooks.json` changes on its own.
 2. In Codex CLI, run `/hooks` once and trust the new hooks. Codex ignores untrusted
    hooks. The Codex desktop app reads the same `~/.codex`, so this covers it too.
 3. Quit the Codex / ChatGPT app with Cmd+Q and open it again, so its built-in
    `codex app-server` loads the hooks.
-4. Send a prompt to any agent and run `awake status` while it works. You should see
-   a `claude-...` or `codex-...` lock.
+4. Cline: hooks are on by default. If you turned them off, turn on "Enable Hooks"
+   in Cline's settings.
+5. Send a prompt to any agent and run `awake status` while it works. You should see
+   a lock named after the agent, like `claude-...`, `cursor-...` or `pi-...`.
+
+Installed an agent later? Run `awake update` (or `./install.sh`) again and it gets
+hooked up too.
 
 ### The sudoers rule
 
@@ -137,6 +169,30 @@ tracked, so `awake resume` (or the timer running out) disables sleep again right
 away if an agent is still working.
 
 `awake on` is handy for a long job you start yourself, like a render or a download.
+`awake run -- <command>` does the same for exactly as long as the command runs:
+
+```bash
+awake run -- ./long-build.sh
+awake run --id render -- blender -b scene.blend -a
+```
+
+### Warp
+
+Warp's built-in agent has no hooks, scripts or other lifecycle events, so awake
+can't tell when it's working. Two ways around it:
+
+- Run Claude Code, Codex, Cursor's CLI, pi, OpenCode or another supported agent in a
+  Warp tab. Their own hooks keep the Mac awake.
+- Wrap Warp's agent CLI in `awake run`, for example `awake run -- oz agent run ...`.
+  The lock is held for the whole command, not just while the agent is working.
+- Leaving a long Warp agent task in the app? Run `awake on` before and `awake off`
+  after.
+
+### Agents that read Claude Code's hooks
+
+Devin and Cursor can also run the hooks in `~/.claude/settings.json`. awake notices
+when its Claude Code hook runs under another agent and skips it, so the session is
+counted once, by that agent's own hook.
 
 The log is in `~/.agent-awake/awake.log`.
 
@@ -164,7 +220,7 @@ again. `awake version` shows what you have.
 awake uninstall
 ```
 
-This removes the hooks, the launchd job and the `awake` link, then restores the
+This removes the hooks and plugins from every agent, the launchd job and the `awake` link, then restores the
 sleep state awake changed. It also deletes `~/.local/share/agent-awake` if the curl
 installer created it. A clone you made yourself stays. The sudoers rule stays too,
 and the command prints how to remove it.
@@ -179,6 +235,11 @@ and the command prints how to remove it.
   calls) loses its lock. Raise `AWAKE_TTL_MIN` if you work like that.
 - If an agent ends its turn while a background task still runs, the lock goes away.
   It comes back as soon as the agent uses a tool again.
+- Windsurf Cascade has no cancel or session-end hook. If you stop Cascade
+  mid-turn, the lock stays until the TTL runs out.
+- The Cline extension fires no hook when a task fails (API error, rate limit). The
+  lock then stays until the TTL runs out, because the editor keeps running.
+- Warp's own agent can't be detected; see [Warp](#warp).
 - If you disable sleep by hand while awake already holds it disabled, awake can't
   tell, and turns sleep back on after the last lock. Run `awake on` instead.
 
@@ -186,7 +247,9 @@ and the command prints how to remove it.
 
 **No locks appear.** Check `~/.agent-awake/awake.log`. With nothing logged, the
 hooks aren't running. Restart the agent, and for Codex make sure you trusted the
-hooks with `/hooks`.
+hooks with `/hooks`. For Cline, check that hooks are enabled in its settings and
+that `~/Documents/Cline/Hooks/PreToolUse` exists and is executable. For pi run
+`/reload`, and for OpenCode restart the app or `opencode` so it loads the plugin.
 
 **`ERROR: sudo pmset disablesleep ... failed` in the log.** The sudoers rule is
 missing or doesn't match. Run the `sudo -n` check above.
@@ -199,7 +262,7 @@ missing or doesn't match. Run the `sudo -n` check above.
 
 ```bash
 tests/run.sh                              # tests, with a fake pmset
-shellcheck bin/awake install.sh uninstall.sh tests/run.sh
+shellcheck -x bin/awake install.sh uninstall.sh scripts/agents.sh tests/run.sh
 ```
 
 The tests never touch your real sleep setting. See [CONTRIBUTING.md](CONTRIBUTING.md)

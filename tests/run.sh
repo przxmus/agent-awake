@@ -181,5 +181,192 @@ osascript -l JavaScript "$ROOT/scripts/hooks.js" remove claude "$cfg" ""
 check "hooks remove drops only ours" 0 "$(grep -c 'hook claude' "$cfg")"
 check "hooks remove keeps other settings" 1 "$(grep -c '"theme"' "$cfg")"
 
+# --- multi-agent hooks -----------------------------------------------------
+
+has_lock() { [ -f "$AWAKE_HOME/locks/$1" ] && echo 1 || echo 0; }
+
+setup session-keys 0
+echo '{"conversationId":"ag-1","hookEventName":"PreInvocation"}' | "$AWAKE" hook antigravity on >/dev/null
+check "antigravity uses conversationId" 1 "$(has_lock antigravity-ag-1)"
+echo '{"conversation_id":"cu-1","hook_event_name":"beforeSubmitPrompt"}' | "$AWAKE" hook cursor on >/dev/null
+check "cursor uses conversation_id" 1 "$(has_lock cursor-cu-1)"
+echo '{"session_id":"cu-1","hook_event_name":"sessionEnd"}' | "$AWAKE" hook cursor off >/dev/null
+check "cursor sessionEnd falls back to session_id" 0 "$(has_lock cursor-cu-1)"
+echo '{"agent_action_name":"pre_user_prompt","trajectory_id":"ws-1"}' | "$AWAKE" hook windsurf on
+check "windsurf uses trajectory_id" 1 "$(has_lock windsurf-ws-1)"
+echo '{"hookName":"PreToolUse","taskId":"171","clineVersion":"4.1"}' | "$AWAKE" hook cline on >/dev/null
+check "cline uses taskId" 1 "$(has_lock cline-171)"
+echo '{"session_id":"dv-1","prompt_id":"p"}' | "$AWAKE" hook devin on
+check "devin uses session_id" 1 "$(has_lock devin-dv-1)"
+"$AWAKE" reset
+
+setup replies 0
+check "antigravity reply is {}" '{}' "$(echo '{}' | "$AWAKE" hook antigravity on)"
+check "cline reply does not cancel" '{"cancel":false}' "$(echo '{}' | "$AWAKE" hook cline on)"
+check "cursor prompt reply continues" '{"continue":true}' \
+  "$(echo '{"hook_event_name":"beforeSubmitPrompt"}' | "$AWAKE" hook cursor on)"
+check "cursor stop reply is {}" '{}' "$(echo '{"hook_event_name":"stop"}' | "$AWAKE" hook cursor off)"
+check "claude reply is empty" '' "$(echo '{}' | "$AWAKE" hook claude on)"
+check "bad tool name stays in the locks dir" '' "$(echo '{}' | "$AWAKE" hook '../x' on)"
+check "bad tool name lock is sanitized" 1 "$(has_lock .._x-unknown)"
+
+setup foreign-host 0
+cp /bin/bash "$WORK/devin" && codesign -s - -f "$WORK/devin" 2>/dev/null
+"$WORK/devin" -c "echo '{\"session_id\":\"f-1\"}' | '$AWAKE' hook claude on"
+check "claude hook run by Devin is skipped" 0 "$(lock_count)"
+"$WORK/devin" -c "echo '{\"session_id\":\"f-1\"}' | '$AWAKE' hook devin on"
+check "devin hook records Devin's pid" 1 "$(grep -c '^pid=[1-9]' "$AWAKE_HOME/locks/devin-f-1")"
+
+setup run 0
+# shellcheck disable=SC2016 # expands in the child shell
+"$AWAKE" run --id job -- bash -c 'find "$AWAKE_HOME/locks" -type f | wc -l | tr -d " " >"$AWAKE_HOME/seen"; exit 7'
+check "run passes the exit status" 7 "$?"
+check "run holds a lock while the command runs" 1 "$(cat "$AWAKE_HOME/seen")"
+check "run releases the lock" 0 "$(lock_count)"
+check "run restores sleep" 0 "$(sleep_state)"
+
+# hooks.js: every config format.
+cfg="$WORK/ag.json"
+echo '{"mine":{"Stop":[{"command":"echo keep"}]}}' >"$cfg"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add antigravity "$cfg" "$AWAKE"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add antigravity "$cfg" "$AWAKE"
+check "antigravity hooks added once" 2 "$(grep -c 'hook antigravity' "$cfg")"
+check "antigravity keeps foreign hooks" 1 "$(grep -c 'echo keep' "$cfg")"
+check "antigravity never hooks PreToolUse" 0 "$(grep -c PreToolUse "$cfg")"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove antigravity "$cfg" ""
+check "antigravity remove drops only ours" "0 1" "$(grep -c 'hook antigravity' "$cfg") $(grep -c 'echo keep' "$cfg")"
+
+cfg="$WORK/cursor.json"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add cursor "$cfg" "$AWAKE"
+check "cursor config gets version 1" 1 "$(grep -c '"version": 1' "$cfg")"
+check "cursor hooks added" 4 "$(grep -c 'hook cursor' "$cfg")"
+check "cursor never hooks preToolUse" 0 "$(grep -c '"preToolUse"' "$cfg")"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove cursor "$cfg" ""
+check "cursor file holding only ours is removed" 0 "$([ -e "$cfg" ] && echo 1 || echo 0)"
+
+cfg="$WORK/windsurf.json"
+echo '{"hooks":{"post_cascade_response":[{"command":"echo keep"}]}}' >"$cfg"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add windsurf "$cfg" "$AWAKE"
+check "windsurf hooks added" 6 "$(grep -c 'hook windsurf' "$cfg")"
+check "windsurf hooks hide output" 6 "$(grep -c '"show_output": false' "$cfg")"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove windsurf "$cfg" ""
+check "windsurf remove keeps foreign hooks" "0 1" "$(grep -c 'hook windsurf' "$cfg") $(grep -c 'echo keep' "$cfg")"
+
+cfg="$WORK/devin.json"
+echo '{"read_config_from":{"claude":true}}' >"$cfg"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add devin "$cfg" "$AWAKE"
+check "devin hooks added" 4 "$(grep -c 'hook devin' "$cfg")"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove devin "$cfg" ""
+check "devin remove keeps settings" "0 1" "$(grep -c 'hook devin' "$cfg") $(grep -c read_config_from "$cfg")"
+
+# agents.sh: file-based integrations in a fake home.
+fake_home="$WORK/fakehome"
+mkdir -p "$fake_home/Documents/Cline/Hooks" "$fake_home/.pi/agent" "$fake_home/.config/opencode" "$fake_home/.cline"
+printf '#!/bin/bash\necho mine\n' >"$fake_home/Documents/Cline/Hooks/TaskCancel"
+(
+  HOME=$fake_home XDG_CONFIG_HOME="" BIN=$AWAKE
+  . "$ROOT/scripts/agents.sh"
+  for a in cline cline-cli pi opencode; do agent_install "$a"; done
+) >/dev/null
+hooks_dir="$fake_home/Documents/Cline/Hooks"
+check "cline hook files are executable" 1 "$([ -x "$hooks_dir/PreToolUse" ] && echo 1 || echo 0)"
+check "cline hook calls awake" 1 "$(grep -c "hook cline on" "$hooks_dir/PreToolUse")"
+check "cline user hook is left alone" 1 "$(grep -c 'echo mine' "$hooks_dir/TaskCancel")"
+check "pi extension has the awake path" 1 "$(grep -c "\"$AWAKE\"" "$fake_home/.pi/agent/extensions/agent-awake.ts")"
+check "opencode plugin is installed" 1 "$([ -f "$fake_home/.config/opencode/plugins/agent-awake.js" ] && echo 1 || echo 0)"
+check "cline cli plugin is installed" 1 "$([ -f "$fake_home/.cline/plugins/agent-awake.js" ] && echo 1 || echo 0)"
+check "no placeholder left" 0 "$(grep -rl __AWAKE_BIN__ "$fake_home" | wc -l | tr -d ' ')"
+(
+  HOME=$fake_home XDG_CONFIG_HOME="" BIN=$AWAKE
+  . "$ROOT/scripts/agents.sh"
+  for a in cline cline-cli pi opencode; do agent_uninstall "$a"; done
+)
+check "uninstall removes our cline hooks" 0 "$([ -e "$hooks_dir/PreToolUse" ] && echo 1 || echo 0)"
+check "uninstall keeps the user's cline hook" 1 "$([ -e "$hooks_dir/TaskCancel" ] && echo 1 || echo 0)"
+check "uninstall removes plugins" 0 "$(find "$fake_home" -name 'agent-awake.*' | wc -l | tr -d ' ')"
+
+setup mutex-freed 0
+echo '{"session_id":"m-1"}' | "$AWAKE" hook claude on
+check "hook frees the mutex" 0 "$([ -d "$AWAKE_HOME/.mutex" ] && echo 1 || echo 0)"
+start=$(date +%s)
+echo '{"session_id":"m-1"}' | "$AWAKE" hook claude off
+check "next hook doesn't wait for the mutex" 1 "$([ $(($(date +%s) - start)) -lt 3 ] && echo 1 || echo 0)"
+
+# --- review regressions ----------------------------------------------------
+
+setup run-mutex 0
+"$AWAKE" run -- true
+check "run frees the mutex" 0 "$([ -d "$AWAKE_HOME/.mutex" ] && echo 1 || echo 0)"
+
+setup run-ttl 0
+# shellcheck disable=SC2016 # expands in the child shell
+"$AWAKE" run --id long -- bash -c 'touch -t 202001010000 "$AWAKE_HOME"/locks/*; "$0" sweep; find "$AWAKE_HOME/locks" -type f | wc -l | tr -d " " >"$AWAKE_HOME/seen"' "$AWAKE"
+check "sweep keeps a running awake run lock past the TTL" 1 "$(cat "$AWAKE_HOME/seen")"
+
+setup nested-id 0
+echo '{"tool_input":{"conversation_id":"inner"},"conversation_id":"outer"}' | "$AWAKE" hook cursor on >/dev/null
+check "session id comes from the top level" 1 "$(has_lock cursor-outer)"
+check "cursor reply ignores nested event names" '{}' \
+  "$(echo '{"hook_event_name":"stop","x":{"hook_event_name":"beforeSubmitPrompt"}}' | "$AWAKE" hook cursor off)"
+
+setup glob-cwd 0
+mkdir -p "$WORK/cwd" && touch "$WORK/cwd/devin.md"
+(cd "$WORK/cwd" && "$WORK/devin" -c "echo '{\"session_id\":\"g-1\"}' | '$AWAKE' hook claude on")
+check "process matching ignores files in the working directory" 0 "$(lock_count)"
+
+cfg="$WORK/bad.json"
+printf '{"hooks": nope' >"$cfg"
+status=0
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add cursor "$cfg" "$AWAKE" 2>/dev/null || status=$?
+check "invalid JSON makes hooks.js fail" 1 "$([ "$status" -ne 0 ] && echo 1 || echo 0)"
+check "invalid JSON is left untouched" '{"hooks": nope' "$(cat "$cfg")"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove cursor "$cfg" "" 2>/dev/null
+check "invalid JSON is never deleted" 1 "$([ -f "$cfg" ] && echo 1 || echo 0)"
+
+cfg="$WORK/foreign.json"
+cat >"$cfg" <<'JSON'
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/usr/local/bin/stay-awake hook notify"}]},{"custom":true}],"Weird":{"x":1}}}
+JSON
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add devin "$cfg" "$AWAKE"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove devin "$cfg" ""
+check "similar foreign commands are kept" 1 "$(grep -c 'stay-awake hook notify' "$cfg")"
+check "unknown hook groups are kept" 1 "$(grep -c '"custom"' "$cfg")"
+check "unknown hook shapes are kept" 1 "$(grep -c '"Weird"' "$cfg")"
+
+cfg="$WORK/ag2.json"
+echo '{"agent-awake":{"Stop":[{"command":"echo mine"}]}}' >"$cfg"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add antigravity "$cfg" "$AWAKE"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove antigravity "$cfg" ""
+check "antigravity keeps handlers added to our named hook" 1 "$(grep -c 'echo mine' "$cfg")"
+
+odd="$WORK/it's & #odd\\dir"
+mkdir -p "$odd/bin" && cp "$AWAKE" "$odd/bin/awake"
+cfg="$WORK/quote.json"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add cursor "$cfg" "$odd/bin/awake"
+cmd=$(/usr/bin/plutil -extract hooks.beforeSubmitPrompt.0.command raw -o - "$cfg")
+out=$(echo '{"conversation_id":"q-1"}' | (AWAKE_HOME="$WORK/home-quote" sh -c "$cmd"))
+check "hook command survives quotes in the path" '{}' "$out"
+check "hook command with odd path takes the lock" 1 "$(find "$WORK/home-quote/locks" -type f | wc -l | tr -d ' ')"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove cursor "$cfg" ""
+check "hook command with odd path is recognized as ours" 0 "$([ -e "$cfg" ] && echo 1 || echo 0)"
+(
+  HOME="$WORK/oddhome" XDG_CONFIG_HOME="" BIN="$odd/bin/awake"
+  . "$ROOT/scripts/agents.sh"
+  agent_install pi
+)
+lit=$(sed -n 's/^const AWAKE = \(".*"\);$/\1/p' "$WORK/oddhome/.pi/agent/extensions/agent-awake.ts")
+check "plugin path literal is escaped" "$odd/bin/awake" \
+  "$(osascript -l JavaScript -e "function run(argv) { return JSON.parse(argv[0]) }" "$lit")"
+
+cfg="$WORK/broken.json"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" add claude "$cfg" "$WORK/missing/awake"
+cmd=$(/usr/bin/plutil -extract hooks.PreToolUse.0.hooks.0.command raw -o - "$cfg")
+status=0
+echo '{}' | sh -c "$cmd" >/dev/null 2>&1 || status=$?
+check "a missing awake never blocks the agent" 0 "$status"
+printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s"}]}]}}' "'$AWAKE' hook claude off" >"$cfg"
+osascript -l JavaScript "$ROOT/scripts/hooks.js" remove claude "$cfg" ""
+check "hooks from older installs are recognized" 0 "$(grep -c 'hook claude' "$cfg")"
+
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]
