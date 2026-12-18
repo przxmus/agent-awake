@@ -263,6 +263,9 @@ and the command prints how to remove it.
   mid-turn, the lock stays until the TTL runs out.
 - The Cline extension fires no hook when a task fails (API error, rate limit). The
   lock then stays until the TTL runs out, because the editor keeps running.
+- Antigravity fires no `Stop` hook when a turn ends because a permission request
+  was denied or cancelled. The lock then stays until the TTL runs out, or until
+  `agy` exits.
 - Warp's own agent can't be detected; see [Warp](#warp).
 - A custom `CLAUDE_CONFIG_DIR` or `CODEX_HOME` (for example the home path of a Claude
   or Codex instance in T3 Code) has its own hooks file that awake doesn't touch. Add
