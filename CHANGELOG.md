@@ -13,6 +13,9 @@ All notable changes are listed here. The format follows
   hooks such as Warp
 - A Claude Code hook that runs inside Devin or Cursor is skipped, so the session
   isn't counted twice
+- Antigravity threads in T3 Code keep the Mac awake: awake hooks the separate
+  Antigravity profiles T3 Code creates, including ones added later (run
+  `awake update`)
 - Hook commands end in `|| true`, so a broken or missing `awake` can never block an
   agent (run `awake update` to get the new commands)
 

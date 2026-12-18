@@ -21,6 +21,7 @@ Supported agents:
 | Cline CLI | `cline` v3 | plugin in `~/.cline/plugins/` |
 | pi | `pi` coding agent | extension in `~/.pi/agent/extensions/` |
 | OpenCode | CLI/TUI and desktop app, V1 and V2 | plugin in `~/.config/opencode/plugins/` |
+| T3 Code | Claude, Codex and Antigravity threads | see [T3 Code](#t3-code) |
 | Warp | Warp's own agent | no hooks exist; see [Warp](#warp) |
 
 macOS only.
@@ -62,7 +63,8 @@ A launchd job runs `awake sweep` every minute. It drops locks whose agent proces
 has exited (crash, closed window), locks of Codex turns that ended without a `Stop`
 hook (lost connection, API error; seen in the session log in `~/.codex/sessions`),
 and locks with no heartbeat for 45 minutes, so a crashed or failed session can't keep
-your laptop awake forever.
+your laptop awake forever. It also adds the hook to Antigravity profiles that
+[T3 Code](#t3-code) created since the install.
 
 ### Why `pmset disablesleep` and not `caffeinate`
 
@@ -176,6 +178,28 @@ awake run -- ./long-build.sh
 awake run --id render -- blender -b scene.blend -a
 ```
 
+### T3 Code
+
+T3 Code starts each provider itself, and awake follows every thread the way it
+follows that agent on its own: a thread holds a lock while its turn runs, and T3 Code
+being open doesn't count.
+
+| Provider | How T3 Code runs it | Covered by |
+|---|---|---|
+| Claude | the `claude` CLI | the Claude Code hooks in `~/.claude/settings.json` |
+| Codex | `codex app-server` | the Codex hooks in `~/.codex/hooks.json` (trust them once with `/hooks`) |
+| Antigravity | `agy acp` with its own profile per Antigravity instance | hooks in `~/.t3/userdata/providers/antigravity/*/config/hooks.json` |
+
+Antigravity in T3 Code doesn't read `~/.gemini/config/hooks.json`. T3 Code gives
+`agy` a separate profile directory for every Antigravity instance, so the installer
+adds awake's hook to each profile, next to any hooks you keep there. The sweep hooks
+profiles of instances you add later within a minute. No restart is needed: `agy`
+reads the hooks at the start of each turn. With `T3CODE_HOME` set, awake looks there
+instead of `~/.t3`.
+
+T3 Code's other providers that wrap a supported agent (Cursor's agent, OpenCode)
+should be covered by that agent's own integration, but haven't been tested.
+
 ### Warp
 
 Warp's built-in agent has no hooks, scripts or other lifecycle events, so awake
@@ -240,6 +264,9 @@ and the command prints how to remove it.
 - The Cline extension fires no hook when a task fails (API error, rate limit). The
   lock then stays until the TTL runs out, because the editor keeps running.
 - Warp's own agent can't be detected; see [Warp](#warp).
+- A custom `CLAUDE_CONFIG_DIR` or `CODEX_HOME` (for example the home path of a Claude
+  or Codex instance in T3 Code) has its own hooks file that awake doesn't touch. Add
+  the hooks there by hand, or leave the home path empty.
 - If you disable sleep by hand while awake already holds it disabled, awake can't
   tell, and turns sleep back on after the last lock. Run `awake on` instead.
 
