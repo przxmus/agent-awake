@@ -781,6 +781,15 @@ check "the write succeeds without the limit" "5 1 0" \
 echo saved >"$cfg.agent-awake-bak"
 hj remove claude "$cfg" follow "$AWAKE" 2>/dev/null
 check "a leftover backup blocks the write" "5 saved" "$(grep -c 'hook claude' "$cfg") $(cat "$cfg.agent-awake-bak")"
+rm -f "$cfg.agent-awake-bak"
+# A writable file in a read-only directory (no room for a backup) is still
+# updated in place.
+chmod 555 "$WORK/fsize"
+status=0
+hj remove claude "$cfg" follow "$AWAKE" 2>/dev/null || status=$?
+chmod 755 "$WORK/fsize"
+check "a writable file in a read-only directory is updated" "0 0 1 0" \
+  "$status $(grep -c 'hook claude' "$cfg") $(grep -c '"keep"' "$cfg") $(exists "$cfg.agent-awake-bak")"
 
 # The real install.sh / uninstall.sh in a fake home (sudo and launchctl
 # stubbed). Moving the checkout, then failing the install, must keep the old
@@ -822,6 +831,24 @@ in_fake_home "$WORK/co/third/uninstall.sh" >/dev/null 2>&1
 check "uninstall after a failed install removes every awake hook" "0 0 dark" \
   "$(claude_cmds "$WORK/co/new") $(claude_cmds "$WORK/co/third") $(grep -o dark "$mv_home/.claude/settings.json")"
 check "a successful uninstall drops the recorded paths" 0 "$(exists "$mv_home/.agent-awake/bin-path")"
+# An install that can't record its path writes no hooks.
+in_fake_home "$WORK/co/third/install.sh" >/dev/null 2>&1
+mv "$WORK/co/third" "$WORK/co/fourth"
+chmod 555 "$mv_home/.agent-awake"
+status=0
+in_fake_home "$WORK/co/fourth/install.sh" >/dev/null 2>&1 || status=$?
+chmod 755 "$mv_home/.agent-awake"
+check "an install that can't record its path changes no hooks" "1 5 0" \
+  "$([ "$status" -ne 0 ] && echo 1 || echo 0) $(claude_cmds "$WORK/co/third") $(claude_cmds "$WORK/co/fourth")"
+# A newline in the checkout path is refused before anything is written.
+nl_co="$WORK/co/new
+line"
+mkdir -p "$nl_co"
+cp -R "$WORK/co/fourth/." "$nl_co/"
+status=0
+in_fake_home "$nl_co/install.sh" >/dev/null 2>&1 || status=$?
+check "a checkout path with a newline is refused" "1 5" \
+  "$([ "$status" -ne 0 ] && echo 1 || echo 0) $(claude_cmds "$WORK/co/third")"
 
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

@@ -136,13 +136,15 @@ function overwrite(handle, data) {
 }
 
 // A copy of `data` next to `path`, mode 0600, never over an existing file: one
-// left there means an earlier write failed and couldn't be undone.
+// left there means an earlier write failed and couldn't be undone. Returns null
+// when no copy can be made (e.g. a writable file in a read-only directory): the
+// write then goes ahead, undone from memory only if it fails.
 function backup(path, data) {
   const bak = `${path}.agent-awake-bak`;
   if (lstat(bak)) fail(`${bak} is left from an earlier failed write; check ${path} against it, then delete it`);
   // 2 = NSDataWritingWithoutOverwriting (O_CREAT | O_EXCL). Created empty and
   // restricted before the content goes in.
-  if (!$.NSData.data.writeToFileOptionsError(bak, 2, null)) fail(`can't create ${bak}; ${path} left unchanged`);
+  if (!$.NSData.data.writeToFileOptionsError(bak, 2, null)) return null;
   fm.setAttributesOfItemAtPathError($({ NSFilePosixPermissions: 0o600 }), bak, null);
   const handle = $.NSFileHandle.fileHandleForUpdatingAtPath(bak);
   try {
@@ -150,7 +152,7 @@ function backup(path, data) {
     overwrite(handle, data);
   } catch (e) {
     fm.removeItemAtPathError(bak, null);
-    fail(`can't write ${bak}; ${path} left unchanged`);
+    return null;
   } finally {
     if (!handle.isNil()) handle.closeFile;
   }
@@ -161,24 +163,25 @@ function writeJson(path, data, file, strict) {
   const text = bytes(JSON.stringify(data, null, 2) + '\n');
   if (file.stat) {
     const handle = reopen(path, file);
-    let bak;
+    let bak = null;
     try {
       bak = backup(path, file.data);
-      overwrite(handle, text);
-    } catch (e) {
-      if (!bak) throw e;
-      // The original fits: the file held it a moment ago.
       try {
-        overwrite(handle, file.data);
-      } catch (_) {
-        fail(`can't write ${path} (${e.message}), nor restore it; its original content is in ${bak}`);
+        overwrite(handle, text);
+      } catch (e) {
+        // The original fits: the file held it a moment ago.
+        try {
+          overwrite(handle, file.data);
+        } catch (_) {
+          fail(`can't write ${path} (${e.message}), nor restore it` + (bak ? `; its original content is in ${bak}` : ''));
+        }
+        if (bak) fm.removeItemAtPathError(bak, null);
+        fail(`can't write ${path} (${e.message}); left unchanged`);
       }
-      fm.removeItemAtPathError(bak, null);
-      fail(`can't write ${path} (${e.message}); left unchanged`);
     } finally {
       handle.closeFile;
     }
-    fm.removeItemAtPathError(bak, null);
+    if (bak) fm.removeItemAtPathError(bak, null);
     return;
   }
   if (!strict) fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(path).stringByDeletingLastPathComponent, true, $(), null);

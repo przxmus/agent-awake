@@ -33,6 +33,14 @@ fi
 
 ROOT="$(cd "$(dirname "$SOURCE")" && pwd)"
 BIN="$ROOT/bin/awake"
+# Awake's paths are recorded one per line (scripts/agents.sh), so a newline in
+# the checkout path would read back as two paths.
+case "$BIN" in
+  *$'\n'*)
+    echo "agent-awake: the checkout path contains a newline; move it somewhere else" >&2
+    exit 1
+    ;;
+esac
 LABEL="local.agent-awake"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 SUDOERS="/etc/sudoers.d/agent-awake"
@@ -73,17 +81,23 @@ failed=0
 # Every awake path the hooks may call: this one is added before any hook is
 # written, and older ones (a moved checkout) stay until all their hooks have been
 # replaced, so a failed or interrupted install can be retried or uninstalled.
-bin_state_add "$BIN" || failed=1
-for agent in $AGENTS; do
-  if agent_present "$agent"; then
-    echo "==> hooks: $(agent_label "$agent") ($(agent_target "$agent" | sed "s#^$HOME#~#"))"
-    agent_install "$agent" || { echo "    failed; the rest of the install continues"; failed=1; }
-  else
-    echo "==> hooks: $(agent_label "$agent") not found, skipped"
-  fi
-done
-# The sweep hooks T3 Code profiles added later, in this T3 Code home.
-t3_enable_sync || failed=1
+# Without that record no hook is written: hooks calling an unrecorded path
+# couldn't be recognized (and replaced or removed) later.
+if bin_state_add "$BIN"; then
+  for agent in $AGENTS; do
+    if agent_present "$agent"; then
+      echo "==> hooks: $(agent_label "$agent") ($(agent_target "$agent" | sed "s#^$HOME#~#"))"
+      agent_install "$agent" || { echo "    failed; the rest of the install continues"; failed=1; }
+    else
+      echo "==> hooks: $(agent_label "$agent") not found, skipped"
+    fi
+  done
+  # The sweep hooks T3 Code profiles added later, in this T3 Code home.
+  t3_enable_sync || failed=1
+else
+  echo "==> hooks: can't record $BIN in $(bin_state_file); no hooks changed"
+  failed=1
+fi
 # Every hook now calls this path: forget the older ones.
 [ "$failed" != 0 ] || bin_state_save "$BIN" || failed=1
 
