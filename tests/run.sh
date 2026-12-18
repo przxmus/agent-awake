@@ -46,6 +46,10 @@ check() {
   fi
 }
 
+# hooks.js <add|remove> <tool> <file> <follow|strict> <awake>...
+hj() { osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@"; }
+hooked() { grep -c 'hook antigravity' "$1" 2>/dev/null; }
+
 # --- tests ----------------------------------------------------------------
 
 setup on-off 0
@@ -175,11 +179,11 @@ check "reset restores sleep" 0 "$(sleep_state)"
 # hooks.js: merging into agent configs (needs macOS osascript).
 cfg="$WORK/settings.json"
 echo '{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo keep"}]}]}}' >"$cfg"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add claude "$cfg" "$AWAKE"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add claude "$cfg" "$AWAKE"
+hj add claude "$cfg" follow "$AWAKE"
+hj add claude "$cfg" follow "$AWAKE"
 check "hooks add is idempotent" 5 "$(grep -c 'hook claude' "$cfg")"
 check "hooks add keeps foreign hooks" 1 "$(grep -c 'echo keep' "$cfg")"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove claude "$cfg" ""
+hj remove claude "$cfg" follow "$AWAKE"
 check "hooks remove drops only ours" 0 "$(grep -c 'hook claude' "$cfg")"
 check "hooks remove keeps other settings" 1 "$(grep -c '"theme"' "$cfg")"
 
@@ -230,35 +234,35 @@ check "run restores sleep" 0 "$(sleep_state)"
 # hooks.js: every config format.
 cfg="$WORK/ag.json"
 echo '{"mine":{"Stop":[{"command":"echo keep"}]}}' >"$cfg"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add antigravity "$cfg" "$AWAKE"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add antigravity "$cfg" "$AWAKE"
+hj add antigravity "$cfg" follow "$AWAKE"
+hj add antigravity "$cfg" follow "$AWAKE"
 check "antigravity hooks added once" 2 "$(grep -c 'hook antigravity' "$cfg")"
 check "antigravity keeps foreign hooks" 1 "$(grep -c 'echo keep' "$cfg")"
 check "antigravity never hooks PreToolUse" 0 "$(grep -c PreToolUse "$cfg")"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove antigravity "$cfg" ""
+hj remove antigravity "$cfg" follow "$AWAKE"
 check "antigravity remove drops only ours" "0 1" "$(grep -c 'hook antigravity' "$cfg") $(grep -c 'echo keep' "$cfg")"
 
 cfg="$WORK/cursor.json"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add cursor "$cfg" "$AWAKE"
+hj add cursor "$cfg" follow "$AWAKE"
 check "cursor config gets version 1" 1 "$(grep -c '"version": 1' "$cfg")"
 check "cursor hooks added" 4 "$(grep -c 'hook cursor' "$cfg")"
 check "cursor never hooks preToolUse" 0 "$(grep -c '"preToolUse"' "$cfg")"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove cursor "$cfg" ""
+hj remove cursor "$cfg" follow "$AWAKE"
 check "cursor file holding only ours is removed" 0 "$([ -e "$cfg" ] && echo 1 || echo 0)"
 
 cfg="$WORK/windsurf.json"
 echo '{"hooks":{"post_cascade_response":[{"command":"echo keep"}]}}' >"$cfg"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add windsurf "$cfg" "$AWAKE"
+hj add windsurf "$cfg" follow "$AWAKE"
 check "windsurf hooks added" 6 "$(grep -c 'hook windsurf' "$cfg")"
 check "windsurf hooks hide output" 6 "$(grep -c '"show_output": false' "$cfg")"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove windsurf "$cfg" ""
+hj remove windsurf "$cfg" follow "$AWAKE"
 check "windsurf remove keeps foreign hooks" "0 1" "$(grep -c 'hook windsurf' "$cfg") $(grep -c 'echo keep' "$cfg")"
 
 cfg="$WORK/devin.json"
 echo '{"read_config_from":{"claude":true}}' >"$cfg"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add devin "$cfg" "$AWAKE"
+hj add devin "$cfg" follow "$AWAKE"
 check "devin hooks added" 4 "$(grep -c 'hook devin' "$cfg")"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove devin "$cfg" ""
+hj remove devin "$cfg" follow "$AWAKE"
 check "devin remove keeps settings" "0 1" "$(grep -c 'hook devin' "$cfg") $(grep -c read_config_from "$cfg")"
 
 # agents.sh: file-based integrations in a fake home.
@@ -377,37 +381,37 @@ check "process matching ignores files in the working directory" 0 "$(lock_count)
 cfg="$WORK/bad.json"
 printf '{"hooks": nope' >"$cfg"
 status=0
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add cursor "$cfg" "$AWAKE" 2>/dev/null || status=$?
+hj add cursor "$cfg" follow "$AWAKE" 2>/dev/null || status=$?
 check "invalid JSON makes hooks.js fail" 1 "$([ "$status" -ne 0 ] && echo 1 || echo 0)"
 check "invalid JSON is left untouched" '{"hooks": nope' "$(cat "$cfg")"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove cursor "$cfg" "" 2>/dev/null
+hj remove cursor "$cfg" follow "$AWAKE" 2>/dev/null
 check "invalid JSON is never deleted" 1 "$([ -f "$cfg" ] && echo 1 || echo 0)"
 
 cfg="$WORK/foreign.json"
 cat >"$cfg" <<'JSON'
 {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/usr/local/bin/stay-awake hook notify"}]},{"custom":true}],"Weird":{"x":1}}}
 JSON
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add devin "$cfg" "$AWAKE"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove devin "$cfg" ""
+hj add devin "$cfg" follow "$AWAKE"
+hj remove devin "$cfg" follow "$AWAKE"
 check "similar foreign commands are kept" 1 "$(grep -c 'stay-awake hook notify' "$cfg")"
 check "unknown hook groups are kept" 1 "$(grep -c '"custom"' "$cfg")"
 check "unknown hook shapes are kept" 1 "$(grep -c '"Weird"' "$cfg")"
 
 cfg="$WORK/ag2.json"
 echo '{"agent-awake":{"Stop":[{"command":"echo mine"}]}}' >"$cfg"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add antigravity "$cfg" "$AWAKE"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove antigravity "$cfg" ""
+hj add antigravity "$cfg" follow "$AWAKE"
+hj remove antigravity "$cfg" follow "$AWAKE"
 check "antigravity keeps handlers added to our named hook" 1 "$(grep -c 'echo mine' "$cfg")"
 
 odd="$WORK/it's & #odd\\dir"
 mkdir -p "$odd/bin" && cp "$AWAKE" "$odd/bin/awake"
 cfg="$WORK/quote.json"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add cursor "$cfg" "$odd/bin/awake"
+hj add cursor "$cfg" follow "$odd/bin/awake"
 cmd=$(/usr/bin/plutil -extract hooks.beforeSubmitPrompt.0.command raw -o - "$cfg")
 out=$(echo '{"conversation_id":"q-1"}' | (AWAKE_HOME="$WORK/home-quote" sh -c "$cmd"))
 check "hook command survives quotes in the path" '{}' "$out"
 check "hook command with odd path takes the lock" 1 "$(find "$WORK/home-quote/locks" -type f | wc -l | tr -d ' ')"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove cursor "$cfg" ""
+hj remove cursor "$cfg" follow "$odd/bin/awake"
 check "hook command with odd path is recognized as ours" 0 "$([ -e "$cfg" ] && echo 1 || echo 0)"
 (
   HOME="$WORK/oddhome" XDG_CONFIG_HOME="" BIN="$odd/bin/awake"
@@ -419,20 +423,19 @@ check "plugin path literal is escaped" "$odd/bin/awake" \
   "$(osascript -l JavaScript -e "function run(argv) { return JSON.parse(argv[0]) }" "$lit")"
 
 cfg="$WORK/broken.json"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" add claude "$cfg" "$WORK/missing/awake"
+hj add claude "$cfg" follow "$WORK/missing/awake"
 cmd=$(/usr/bin/plutil -extract hooks.PreToolUse.0.hooks.0.command raw -o - "$cfg")
 status=0
 echo '{}' | sh -c "$cmd" >/dev/null 2>&1 || status=$?
 check "a missing awake never blocks the agent" 0 "$status"
 printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s"}]}]}}' "'$AWAKE' hook claude off" >"$cfg"
-osascript -l JavaScript "$ROOT/scripts/hooks.js" remove claude "$cfg" ""
+hj remove claude "$cfg" follow "$AWAKE"
 check "hooks from older installs are recognized" 0 "$(grep -c 'hook claude' "$cfg")"
 
 # --- hooks.js file handling ------------------------------------------------
 
 is_link() { [ -L "$1" ] && echo 1 || echo 0; }
 exists() { [ -e "$1" ] && echo 1 || echo 0; }
-hj() { osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@"; }
 
 # A symlinked config (a dotfiles setup) is updated in its target, never replaced.
 secret="$WORK/secret.json"
@@ -440,68 +443,140 @@ echo '{"secret":true}' >"$secret" && chmod 600 "$secret"
 target="$WORK/dotfiles-settings.json"
 echo '{"theme":"dark"}' >"$target" && chmod 600 "$target"
 ln -sf "$target" "$WORK/linked-settings.json"
-hj add claude "$WORK/linked-settings.json" "$AWAKE"
+hj add claude "$WORK/linked-settings.json" follow "$AWAKE"
 check "symlinked settings stay a symlink" 1 "$(is_link "$WORK/linked-settings.json")"
 check "symlinked settings target gets the hooks" 5 "$(grep -c 'hook claude' "$target")"
 check "symlinked settings target keeps its mode" 600 "$(stat -f %Lp "$target")"
 ln -sf "$WORK/gone.json" "$WORK/dangling-settings.json"
-hj add claude "$WORK/dangling-settings.json" "$AWAKE" 2>/dev/null
+hj add claude "$WORK/dangling-settings.json" follow "$AWAKE" 2>/dev/null
 check "dangling settings symlink is left alone" "1 0" "$(is_link "$WORK/dangling-settings.json") $(exists "$WORK/gone.json")"
 cfg="$WORK/strict-link.json"
 ln -sf "$secret" "$cfg"
 status=0
-hj add antigravity "$cfg" "$AWAKE" strict 2>/dev/null || status=$?
+hj add antigravity "$cfg" strict "$AWAKE" 2>/dev/null || status=$?
 check "strict mode rejects a symlink" "1 1 {\"secret\":true}" "$([ "$status" -ne 0 ] && echo 1) $(is_link "$cfg") $(cat "$secret")"
 
 # Modes, special files, and files that need no change.
 cfg="$WORK/private.json"
 echo '{}' >"$cfg" && chmod 600 "$cfg"
-hj add windsurf "$cfg" "$AWAKE"
+hj add windsurf "$cfg" follow "$AWAKE"
 check "a rewritten file keeps its mode" 600 "$(stat -f %Lp "$cfg")"
 touch -t 202001010000 "$cfg"
 before=$(stat -f '%i %m' "$cfg")
-hj add windsurf "$cfg" "$AWAKE"
+hj add windsurf "$cfg" follow "$AWAKE"
 check "a file that already has the hooks is not rewritten" "$before" "$(stat -f '%i %m' "$cfg")"
 mkfifo "$WORK/fifo.json"
 status=0
-hj add claude "$WORK/fifo.json" "$AWAKE" 2>/dev/null || status=$?
+hj add claude "$WORK/fifo.json" follow "$AWAKE" 2>/dev/null || status=$?
 check "a FIFO is refused, not read" "1 1" "$([ "$status" -ne 0 ] && echo 1) $([ -p "$WORK/fifo.json" ] && echo 1)"
 
+# Another writer between hooks.js's read and its write. A test-only copy of
+# hooks.js runs a shell command once, right after the merge.
+hj_race() {
+  local race=$1
+  shift
+  {
+    cat "$ROOT/scripts/hooks.js"
+    printf '\nObjC.import("stdlib");\nconst realMerge = merge;\nlet raced = false;\n'
+    printf 'merge = function (...a) { realMerge(...a); if (!raced) { raced = true; $.system(%s); } };\n' \
+      "$(osascript -l JavaScript -e 'function run(argv) { return JSON.stringify(argv[0]) }' "$race")"
+  } >"$WORK/hooks-race.js"
+  osascript -l JavaScript "$WORK/hooks-race.js" "$@"
+}
 # Lost updates: a file another program writes while hooks.js merges is merged again.
 cfg="$WORK/race.json"
 echo '{"first":1}' >"$cfg"
-AGENT_AWAKE_TEST_RACE="echo '{\"first\":1,\"second\":2}' >'$cfg'" hj add antigravity "$cfg" "$AWAKE" strict
+hj_race "echo '{\"first\":1,\"second\":2}' >'$cfg'" add antigravity "$cfg" strict "$AWAKE"
 check "a write during the merge is kept" "1 1 2" \
   "$(grep -c '"first"' "$cfg") $(grep -c '"second"' "$cfg") $(grep -c 'hook antigravity' "$cfg")"
 check "no temp file is left behind" 0 "$(find "$WORK" -maxdepth 1 -name '.race.json.*' | wc -l | tr -d ' ')"
+# In-place rewrite: same inode, so mode, ACL, extended attributes and a chmod made
+# meanwhile all stay.
+cfg="$WORK/inplace.json"
+echo '{}' >"$cfg" && chmod 640 "$cfg"
+chmod +a "everyone deny delete" "$cfg"
+xattr -w com.example.agent-awake-test kept "$cfg"
+inode=$(stat -f %i "$cfg")
+hj_race "chmod 604 '$cfg'" add cursor "$cfg" follow "$AWAKE"
+check "a rewritten file keeps its inode" "$inode 4" "$(stat -f %i "$cfg") $(grep -c 'hook cursor' "$cfg")"
+check "a chmod during the merge isn't undone" 604 "$(stat -f %Lp "$cfg")"
+# shellcheck disable=SC2010 # ls -le is the way to read an ACL
+check "a rewritten file keeps its ACL" 1 "$(ls -led "$cfg" | grep -c 'everyone deny delete')"
+check "a rewritten file keeps its extended attributes" kept "$(xattr -p com.example.agent-awake-test "$cfg")"
+other_group=$(id -Gn | tr ' ' '\n' | grep -vx "$(id -gn)" | head -n 1)
+if [ -n "$other_group" ] && chgrp "$other_group" "$cfg" 2>/dev/null; then
+  echo '{"x":1}' >"$cfg"
+  hj add cursor "$cfg" follow "$AWAKE"
+  check "a rewritten file keeps its group" "$other_group" "$(stat -f %Sg "$cfg")"
+fi
+chmod -a "everyone deny delete" "$cfg"
+# A file that is replaced (renamed over) during the merge is merged again, by inode.
+cfg="$WORK/replaced.json"
+echo '{"a":1}' >"$cfg"
+hj_race "echo '{\"a\":1}' >'$cfg.new' && mv '$cfg.new' '$cfg'" add antigravity "$cfg" strict "$AWAKE"
+check "a file replaced during the merge is merged again" "1 2" "$(grep -c '"a"' "$cfg") $(hooked "$cfg")"
+# A new file is created exclusively, with mode 0600; one that appears meanwhile is kept.
+cfg="$WORK/new-dir/hooks.json"
+hj add cursor "$cfg" follow "$AWAKE"
+check "a new hooks file is private" 600 "$(stat -f %Lp "$cfg")"
+cfg="$WORK/appears.json"
+hj_race "echo '{\"theirs\":1}' >'$cfg'" add antigravity "$cfg" strict "$AWAKE"
+check "a file created during the merge is merged, not overwritten" "1 2" "$(grep -c theirs "$cfg") $(hooked "$cfg")"
 
-# Exact handlers: a lookalike command isn't ours; a partial install is completed.
+# Exact handlers: only commands awake wrote, from a known awake path, for this tool.
 cfg="$WORK/lookalike.json"
 echo '{"mine":{"PreInvocation":[{"command":"echo hook antigravity on"}]}}' >"$cfg"
-hj add antigravity "$cfg" "$AWAKE"
+hj add antigravity "$cfg" follow "$AWAKE"
 check "a lookalike foreign command doesn't count as ours" "3 1" \
   "$(grep -c 'hook antigravity' "$cfg") $(grep -c 'echo hook antigravity on' "$cfg")"
 cfg="$WORK/partial.json"
 printf '{"agent-awake":{"PreInvocation":[{"type":"command","command":"%s","timeout":5}]}}\n' \
   "'$AWAKE' hook antigravity on || true" >"$cfg"
-hj add antigravity "$cfg" "$AWAKE"
+hj add antigravity "$cfg" follow "$AWAKE"
 check "a missing handler is added, the present one kept once" "1 1" \
   "$(grep -c 'hook antigravity on' "$cfg") $(grep -c 'hook antigravity off' "$cfg")"
+cfg="$WORK/other-awake.json"
+cat >"$cfg" <<'JSON'
+{"agent-awake":{"Stop":[{"command":"'/opt/another/awake' hook antigravity off"},{"command":"'/opt/another/awake' hook custom-tool on"}]}}
+JSON
+hj add antigravity "$cfg" follow "$AWAKE"
+hj remove antigravity "$cfg" follow "$AWAKE"
+check "another program's awake handlers are never touched" 2 "$(grep -c '/opt/another/awake' "$cfg")"
+printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s"}]}]}}\n' "'$AWAKE' hook codex off" >"$cfg"
+hj remove claude "$cfg" follow "$AWAKE"
+check "another integration's handler is never touched" 1 "$(grep -c 'hook codex off' "$cfg")"
+# A moved checkout: handlers from the old path are replaced, not duplicated.
+printf '{"agent-awake":{"Stop":[{"command":"%s"}]}}\n' "'/old/place/bin/awake' hook antigravity off || true" >"$cfg"
+hj add antigravity "$cfg" follow "$AWAKE" /old/place/bin/awake
+check "handlers from an older awake path are replaced" "0 2" "$(grep -c /old/place "$cfg") $(hooked "$cfg")"
 
 # Remove keeps settings it didn't write, even under our hook's name.
 cfg="$WORK/enabled.json"
 echo '{"agent-awake":{"enabled":false}}' >"$cfg"
-hj remove antigravity "$cfg" ""
+hj remove antigravity "$cfg" follow "$AWAKE"
 check "remove keeps a file with only our hook's enabled flag" '{"agent-awake":{"enabled":false}}' "$(cat "$cfg")"
 echo '{"agent-awake":{"Stop":[]}}' >"$cfg"
-hj remove antigravity "$cfg" ""
+hj remove antigravity "$cfg" follow "$AWAKE"
 check "remove keeps an empty list it didn't empty" '{"agent-awake":{"Stop":[]}}' "$(cat "$cfg")"
 echo '{"hooks":{}}' >"$cfg"
-hj remove cursor "$cfg" ""
+hj remove cursor "$cfg" follow "$AWAKE"
 check "remove keeps an empty hooks map it didn't empty" '{"hooks":{}}' "$(cat "$cfg")"
-hj add antigravity "$cfg" "$AWAKE"
-hj remove antigravity "$cfg" ""
+hj add antigravity "$cfg" follow "$AWAKE"
+hj remove antigravity "$cfg" follow "$AWAKE"
 check "remove still drops what it emptied" '{"hooks":{}}' "$(tr -d ' \n' <"$cfg")"
+
+echo '{"agent-awake":{"enabled":false}}' >"$cfg"
+hj add antigravity "$cfg" follow "$AWAKE"
+hj remove antigravity "$cfg" follow "$AWAKE"
+check "removing our handlers keeps the user's enabled flag" '{"agent-awake":{"enabled":false}}' "$(tr -d ' \n' <"$cfg")"
+# A symlinked hooks-only file isn't deleted from under its link.
+target="$WORK/dotfiles-cursor.json"
+echo '{}' >"$target"
+ln -sf "$target" "$WORK/linked-cursor.json"
+hj add cursor "$WORK/linked-cursor.json" follow "$AWAKE"
+hj remove cursor "$WORK/linked-cursor.json" follow "$AWAKE"
+check "removing the last hooks keeps a symlinked file's target" "1 1 0" \
+  "$(is_link "$WORK/linked-cursor.json") $(exists "$target") $(grep -c 'hook cursor' "$target")"
 
 # --- T3 Code review regressions --------------------------------------------
 
@@ -513,7 +588,6 @@ t3_fresh() {
   shift
   for p in "$@"; do mkdir -p "$t3_profiles/$p/config"; done
 }
-hooked() { grep -c 'hook antigravity' "$1" 2>/dev/null; }
 
 # Symlinks: never followed or replaced in T3 Code profiles.
 setup t3-symlink 0

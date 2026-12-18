@@ -1,13 +1,13 @@
 // Add or remove awake hooks in an agent's JSON hooks config.
-// usage: osascript -l JavaScript hooks.js <add|remove> <tool> <config.json> <awake-bin> [strict]
+// usage: osascript -l JavaScript hooks.js <add|remove> <tool> <config.json> <follow|strict> <awake-bin> [<older-awake-bin>...]
 // tools: claude, codex, devin, antigravity, cursor, windsurf
+// follow: a symlinked config file (a dotfiles repo, say) is followed and its
+// target updated; a missing directory is created.
 // strict: the config file and its directory must not be symlinks (it is skipped
-// with an error otherwise), and the directory must already exist. Without it a
-// symlinked config file is followed and its target updated.
+// with an error otherwise), and the directory must already exist.
+// Handlers count as awake's only if they run one of the given awake paths with
+// this tool's name; older paths come from earlier installs (a moved checkout).
 ObjC.import('Foundation');
-ObjC.import('stdio');
-ObjC.import('unistd');
-ObjC.import('stdlib');
 
 // Event -> lock action, per tool.
 const EVENTS = {
@@ -50,23 +50,21 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // --- files ---------------------------------------------------------------
+//
+// An existing file is rewritten in place: same inode, so its owner, group, mode,
+// ACL and extended attributes stay as they are, and a chmod made meanwhile isn't
+// undone. The write isn't atomic; these files are a few hundred bytes. Only a
+// missing file is created, exclusively, with mode 0600.
 
 // lstat: the entry itself, not a symlink's target. null when missing.
 function lstat(path) {
   const a = fm.attributesOfItemAtPathError(path, null);
   if (a.isNil()) return null;
-  return {
-    type: ObjC.unwrap(a.fileType),
-    mode: Number(a.filePosixPermissions),
-    mtime: Number(a.fileModificationDate.timeIntervalSince1970),
-  };
+  return { type: ObjC.unwrap(a.fileType), inode: Number(a.fileSystemFileNumber) };
 }
 
-function readText(path) {
-  const text = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
-  if (text.isNil()) fail(`can't read ${path}; left unchanged`);
-  return ObjC.unwrap(text);
-}
+const utf8 = (data) => ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+const bytes = (text) => $(text).dataUsingEncoding($.NSUTF8StringEncoding);
 
 // The file as found: { stat, raw }. Only regular files are read: a FIFO or device
 // would block or never end. In strict mode a symlink is an error.
@@ -80,11 +78,13 @@ function load(path, strict) {
   if (!stat) return { stat: null, raw: null };
   if (stat.type === 'NSFileTypeSymbolicLink') fail(`${path} is a symlink; skipped`);
   if (stat.type !== 'NSFileTypeRegular') fail(`${path} is not a regular file; left unchanged`);
-  return { stat, raw: readText(path) };
+  const raw = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+  if (raw.isNil()) fail(`can't read ${path}; left unchanged`);
+  return { stat, raw: ObjC.unwrap(raw) };
 }
 
-// Outside strict mode a symlinked config (a dotfiles repo, say) is followed, and the
-// file it points to is updated in place of the link. A dangling one is an error.
+// Outside strict mode a symlinked config is followed, and the file it points to is
+// updated in place of the link. A dangling one is an error.
 function resolve(path, strict) {
   const stat = lstat(path);
   if (strict || !stat || stat.type !== 'NSFileTypeSymbolicLink') return path;
@@ -106,63 +106,57 @@ function parse(path, raw) {
   return data;
 }
 
-// Tests only: a shell command run once, just before the check below, to simulate
-// another writer.
-let raceHook = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey('AGENT_AWAKE_TEST_RACE'));
-
-// Throws Changed if the file isn't what load() saw: someone else wrote it since.
-function unchanged(path, file) {
-  if (raceHook) {
-    $.system(raceHook);
-    raceHook = undefined;
-  }
+// Opens the file load() read, for update. Throws Changed if someone else wrote,
+// replaced or removed it since. The path is checked again after opening, so the
+// handle can't be a symlink or file that was swapped in.
+function reopen(path, file) {
+  const handle = $.NSFileHandle.fileHandleForUpdatingAtPath(path);
+  if (handle.isNil()) throw new Changed();
   const now = lstat(path);
-  if (!file.stat) {
-    if (now) throw new Changed();
-    return;
+  if (!now || now.type !== 'NSFileTypeRegular' || now.inode !== file.stat.inode || utf8(handle.readDataToEndOfFile) !== file.raw) {
+    handle.closeFile;
+    throw new Changed();
   }
-  if (!now || now.type !== file.stat.type || now.mtime !== file.stat.mtime) throw new Changed();
-  if (now.type === 'NSFileTypeRegular' && readText(path) !== file.raw) throw new Changed();
+  return handle;
 }
 
 function writeJson(path, data, file, strict) {
-  const text = JSON.stringify(data, null, 2) + '\n';
-  const dir = $(path).stringByDeletingLastPathComponent;
-  if (!strict) fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, $(), null);
-  // Write a temp file next to it with the old file's mode, check nobody changed the
-  // file meanwhile, then rename it over the old one.
-  const mode = file.stat ? file.stat.mode : 0o644;
-  const name = $(path).lastPathComponent.js;
-  const tmp = `${dir.js}/.${name}.agent-awake-${$.getpid()}.tmp`;
-  const bytes = $(text).dataUsingEncoding($.NSUTF8StringEncoding);
-  fm.removeItemAtPathError(tmp, null);
-  if (!fm.createFileAtPathContentsAttributes(tmp, bytes, $({ NSFilePosixPermissions: mode }))) fail(`can't write ${path}`);
-  fm.setAttributesOfItemAtPathError($({ NSFilePosixPermissions: mode }), tmp, null);
-  try {
-    unchanged(path, file);
-    if ($.rename(tmp, path) !== 0) fail(`can't replace ${path}`);
-  } catch (e) {
-    fm.removeItemAtPathError(tmp, null);
-    throw e;
+  const text = bytes(JSON.stringify(data, null, 2) + '\n');
+  if (file.stat) {
+    const handle = reopen(path, file);
+    handle.seekToFileOffset(0);
+    handle.writeData(text);
+    handle.truncateFileAtOffset(text.length);
+    handle.closeFile;
+    return;
   }
+  if (!strict) fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(path).stringByDeletingLastPathComponent, true, $(), null);
+  // 2 = NSDataWritingWithoutOverwriting: O_CREAT | O_EXCL, so a file (or symlink)
+  // that appeared meanwhile is never overwritten.
+  if (!text.writeToFileOptionsError(path, 2, null)) {
+    if (lstat(path)) throw new Changed();
+    fail(`can't write ${path}`);
+  }
+  fm.setAttributesOfItemAtPathError($({ NSFilePosixPermissions: 0o600 }), path, null);
 }
 
 function removeFile(path, file) {
-  unchanged(path, file);
+  reopen(path, file).closeFile;
   if (!fm.removeItemAtPathError(path, null)) fail(`can't delete ${path}`);
 }
 
 // --- merging -------------------------------------------------------------
 
-// Only the exact commands awake generates: '<path>/awake' hook <tool> on|off,
-// with or without the trailing `|| true` (older installs).
-const OURS = /^'(?:[^']|'\\'')*\/awake' hook [a-z-]+ (?:on|off)(?: \|\| true)?$/;
-const isOurs = (hook) => isObject(hook) && typeof hook.command === 'string' && OURS.test(hook.command);
-
 const shellQuote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
 // `|| true`: a broken or missing awake must never block the agent. Claude Code,
 // for one, treats exit code 2 (bash's syntax-error code) as "block this tool call".
 const command = (bin, tool, action) => `${shellQuote(bin)} hook ${tool} ${action} || true`;
+
+// The exact commands awake has written for this tool from the given awake paths,
+// with and without the trailing `|| true` (older installs). Set by run(). Anything
+// else, however similar, belongs to someone else and is never touched.
+let OURS = new Set();
+const isOurs = (hook) => isObject(hook) && typeof hook.command === 'string' && OURS.has(hook.command);
 
 // The handler awake wants per event: { Event: handler }, empty when removing.
 function wanted(mode, tool, bin, handler) {
@@ -232,16 +226,15 @@ function underHooks(config, mode, path, want, prune) {
   else if (dropped) delete config.hooks;
 }
 
-// Antigravity: our handlers live in a named hook, "agent-awake". Handlers someone
-// else put there are kept, and so is the hook itself unless removing ours left
-// nothing in it but "enabled".
+// Antigravity: our handlers live in a named hook, "agent-awake". Anything else in
+// it (someone's handler, an "enabled" flag) is kept, and so is the hook itself
+// unless removing ours left it empty.
 function named(config, mode, path, want) {
   if (config[NAME] === undefined && mode !== 'add') return;
   const spec = config[NAME] === undefined ? {} : config[NAME];
   if (!isObject(spec)) fail(`unexpected "${NAME}" in ${path}; left unchanged`);
   const dropped = sync(spec, want, pruneHandler, `${NAME} in ${path}`);
-  const left = Object.keys(spec).filter((k) => k !== 'enabled');
-  if (mode === 'remove' && dropped && !left.length) delete config[NAME];
+  if (mode === 'remove' && dropped && !Object.keys(spec).length) delete config[NAME];
   else config[NAME] = spec;
 }
 
@@ -282,24 +275,33 @@ function attempt(mode, tool, link, bin, strict) {
   if (JSON.stringify(config) === before) return;
 
   // A hooks-only file (Antigravity, Cursor, Windsurf) that held nothing but ours
-  // goes away. Settings files that hold other things (Claude, Codex, Devin) stay.
-  // Only reached when something of ours was dropped.
+  // goes away. Settings files that hold other things (Claude, Codex, Devin) stay,
+  // and so does a symlinked file: its target gets what is left, so the link
+  // doesn't dangle. Only reached when something of ours was dropped.
   const hooksOnly = ['antigravity', 'cursor', 'windsurf'].includes(tool);
   const keys = Object.keys(config).filter((k) => !(tool === 'cursor' && k === 'version' && !config.hooks));
-  if (mode === 'remove' && hooksOnly && keys.length === 0) return removeFile(path, file);
+  if (mode === 'remove' && hooksOnly && keys.length === 0 && path === link) return removeFile(path, file);
   writeJson(path, config, file, strict);
 }
 
 function run(argv) {
-  const [mode, tool, path, bin, flag] = argv;
+  const [mode, tool, path, flag, ...bins] = argv;
   if (!EVENTS[tool]) fail(`unknown tool: ${tool}`);
   if (mode !== 'add' && mode !== 'remove') fail(`unknown mode: ${mode}`);
-  const strict = flag === 'strict';
+  if (flag !== 'follow' && flag !== 'strict') fail(`unknown flag: ${flag}`);
+  if (!bins.length || bins.some((b) => !b.startsWith('/'))) fail('the awake path must be absolute');
+  OURS = new Set();
+  for (const bin of bins) {
+    for (const action of ['on', 'off']) {
+      OURS.add(command(bin, tool, action));
+      OURS.add(`${shellQuote(bin)} hook ${tool} ${action}`);
+    }
+  }
   // Someone else (the agent, the user) wrote the file while we merged: start over
   // from what is there now.
   for (let i = 0; ; i++) {
     try {
-      return attempt(mode, tool, path, bin, strict);
+      return attempt(mode, tool, path, bins[0], flag === 'strict');
     } catch (e) {
       if (!(e instanceof Changed)) throw e;
       if (i >= 2) fail(`${path} keeps changing; left unchanged, try again`);

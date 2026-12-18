@@ -80,13 +80,27 @@ cline_extension_installed() {
   return 1
 }
 
+# hooks_js add|remove TOOL FILE follow|strict: awake's paths go last, the current
+# one first, then the one the last install recorded if it differs (a moved
+# checkout), so its handlers are recognized and replaced.
 hooks_js() {
-  osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@"
+  local old
+  old=$(head -n 1 "$(bin_state_file)" 2>/dev/null)
+  if [ -n "$old" ] && [ "$old" != "$BIN" ]; then
+    osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN" "$old"
+  else
+    osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN"
+  fi
 }
 
 # awake's state directory (bin/awake uses the same default).
 awake_home() {
   echo "${AWAKE_HOME:-$HOME/.agent-awake}"
+}
+
+# The awake path the hooks call, recorded by install.sh.
+bin_state_file() {
+  echo "$(awake_home)/bin-path"
 }
 
 # The T3 Code data directory the install found, kept for the sweep and the
@@ -154,12 +168,12 @@ t3_antigravity_profiles() {
   return 0
 }
 
-# t3_antigravity_each add|remove BIN: run hooks.js on every profile. Symlinks and
+# t3_antigravity_each add|remove: run hooks.js on every profile. Symlinks and
 # special files are skipped with a warning: awake writes only regular files it
 # owns the path of, and never reads a FIFO (it would block). Every profile is
 # tried; returns 1 and lists the paths if any failed.
 t3_antigravity_each() {
-  local mode=$1 bin=$2 p f failed="" profiles
+  local mode=$1 p f failed="" profiles
   profiles=$(t3_antigravity_profiles)
   local IFS='
 '
@@ -173,7 +187,7 @@ t3_antigravity_each() {
       echo "    skipped: $f (not a regular file)"
       continue
     fi
-    hooks_js "$mode" antigravity "$f" "$bin" strict || failed="$failed$f$IFS"
+    hooks_js "$mode" antigravity "$f" strict || failed="$failed$f$IFS"
   done
   [ -z "$failed" ] && return 0
   for f in $failed; do echo "    failed: $f"; done
@@ -191,7 +205,7 @@ install_t3_antigravity() {
   local status=0
   hooks_lock || { echo "    failed: another awake process holds $(awake_home)/.hooks-lock"; return 1; }
   t3_save_home
-  t3_antigravity_each add "$BIN" || status=1
+  t3_antigravity_each add || status=1
   hooks_unlock
   return "$status"
 }
@@ -203,7 +217,7 @@ remove_t3_antigravity() {
   local status=0
   hooks_lock || { echo "    failed: another awake process holds $(awake_home)/.hooks-lock"; return 1; }
   [ -f "$(t3_state_file)" ] && mv -f "$(t3_state_file)" "$(t3_state_file).removed"
-  t3_antigravity_each remove "" || status=1
+  t3_antigravity_each remove || status=1
   hooks_unlock
   return "$status"
 }
@@ -220,7 +234,7 @@ sync_t3_antigravity() {
   trap 'exit 143' TERM
   # Re-checked under the lock: an uninstall may have finished meanwhile.
   if [ -f "$(t3_state_file)" ]; then
-    t3_antigravity_each add "$BIN"
+    t3_antigravity_each add
   fi
   hooks_unlock
   trap - EXIT TERM
@@ -278,7 +292,7 @@ agent_install() {
   local target
   target=$(agent_target "$1")
   case "$1" in
-    claude | codex | antigravity | cursor | windsurf | devin) hooks_js add "$1" "$target" "$BIN" ;;
+    claude | codex | antigravity | cursor | windsurf | devin) hooks_js add "$1" "$target" follow ;;
     t3-antigravity) install_t3_antigravity ;;
     cline) install_cline_hooks ;;
     cline-cli) install_plugin "$ROOT/integrations/cline/agent-awake.js" "$target" ;;
@@ -292,7 +306,7 @@ agent_uninstall() {
   local target
   target=$(agent_target "$1")
   case "$1" in
-    claude | codex | antigravity | cursor | windsurf | devin) hooks_js remove "$1" "$target" "" ;;
+    claude | codex | antigravity | cursor | windsurf | devin) hooks_js remove "$1" "$target" follow ;;
     t3-antigravity) remove_t3_antigravity ;;
     cline) remove_cline_hooks ;;
     cline-cli | pi | opencode) remove_managed "$target" ;;
