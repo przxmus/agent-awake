@@ -5,7 +5,7 @@
 
 # Every integration, in install order. Used by install.sh and uninstall.sh.
 # shellcheck disable=SC2034
-AGENTS="claude codex antigravity cursor windsurf devin cline cline-cli pi opencode"
+AGENTS="claude codex antigravity t3-antigravity cursor windsurf devin cline cline-cli pi opencode"
 
 # Files awake writes carry this marker, so they can be told apart from the user's.
 MARKER="agent-awake:managed"
@@ -19,6 +19,7 @@ agent_label() {
     claude) echo "Claude Code" ;;
     codex) echo "Codex" ;;
     antigravity) echo "Antigravity" ;;
+    t3-antigravity) echo "Antigravity in T3 Code" ;;
     cursor) echo "Cursor" ;;
     windsurf) echo "Windsurf" ;;
     devin) echo "Devin Local / Devin CLI" ;;
@@ -35,6 +36,7 @@ agent_target() {
     claude) echo "$HOME/.claude/settings.json" ;;
     codex) echo "$HOME/.codex/hooks.json" ;;
     antigravity) echo "$HOME/.gemini/config/hooks.json" ;;
+    t3-antigravity) echo "$(t3_home)/userdata/providers/antigravity/*/config/hooks.json" ;;
     cursor) echo "$HOME/.cursor/hooks.json" ;;
     windsurf) echo "$HOME/.codeium/windsurf/hooks.json" ;;
     devin) echo "${XDG_CONFIG_HOME:-$HOME/.config}/devin/config.json" ;;
@@ -56,6 +58,7 @@ agent_present() {
     codex) [ -d "$HOME/.codex" ] || command -v codex >/dev/null ;;
     antigravity) [ -d "$HOME/.gemini/config" ] || [ -d "$HOME/.gemini/antigravity-cli" ] ||
       command -v agy >/dev/null || has_app Antigravity ;;
+    t3-antigravity) [ -n "$(t3_antigravity_profiles)" ] ;;
     cursor) [ -d "$HOME/.cursor" ] || command -v cursor-agent >/dev/null || has_app Cursor ;;
     windsurf) [ -d "$HOME/.codeium/windsurf" ] || has_app Windsurf ;;
     devin) [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/devin" ] || command -v devin >/dev/null || has_app Devin ;;
@@ -79,6 +82,50 @@ cline_extension_installed() {
 
 hooks_js() {
   osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@"
+}
+
+# T3 Code's data directory (T3 Code reads the same variable).
+t3_home() {
+  echo "${T3CODE_HOME:-$HOME/.t3}"
+}
+
+# T3 Code runs Antigravity as `agy acp --gemini-dir <profile>`, with one profile per
+# provider instance. agy then reads <profile>/config/hooks.json instead of
+# ~/.gemini/config/hooks.json, and T3 Code doesn't link that file into the profile.
+# Prints each profile whose config dir exists. (A profile without one hasn't run agy
+# yet; creating it early could skip agy's own setup.)
+t3_antigravity_profiles() {
+  local base d
+  base=$(t3_home)
+  for d in "$base"/userdata/providers/antigravity/*/config "$base"/dev/providers/antigravity/*/config; do
+    [ -d "$d" ] && dirname "$d"
+  done
+  return 0
+}
+
+install_t3_antigravity() {
+  local p
+  t3_antigravity_profiles | while IFS= read -r p; do
+    hooks_js add antigravity "$p/config/hooks.json" "$BIN"
+  done
+}
+
+remove_t3_antigravity() {
+  local p
+  t3_antigravity_profiles | while IFS= read -r p; do
+    hooks_js remove antigravity "$p/config/hooks.json" ""
+  done
+}
+
+# Hook T3 Code Antigravity profiles added since the install. Run by `awake sweep`,
+# so a new Antigravity instance in T3 Code is covered within a minute. Only touches
+# profiles that have no awake hook yet.
+sync_t3_antigravity() {
+  local p
+  t3_antigravity_profiles | while IFS= read -r p; do
+    grep -q "hook antigravity on" "$p/config/hooks.json" 2>/dev/null && continue
+    hooks_js add antigravity "$p/config/hooks.json" "$BIN"
+  done
 }
 
 # Copy a plugin template into place with the awake path filled in. Leaves a file
@@ -134,6 +181,7 @@ agent_install() {
   target=$(agent_target "$1")
   case "$1" in
     claude | codex | antigravity | cursor | windsurf | devin) hooks_js add "$1" "$target" "$BIN" ;;
+    t3-antigravity) install_t3_antigravity ;;
     cline) install_cline_hooks ;;
     cline-cli) install_plugin "$ROOT/integrations/cline/agent-awake.js" "$target" ;;
     pi) install_plugin "$ROOT/integrations/pi/agent-awake.ts" "$target" ;;
@@ -147,6 +195,7 @@ agent_uninstall() {
   target=$(agent_target "$1")
   case "$1" in
     claude | codex | antigravity | cursor | windsurf | devin) hooks_js remove "$1" "$target" "" ;;
+    t3-antigravity) remove_t3_antigravity ;;
     cline) remove_cline_hooks ;;
     cline-cli | pi | opencode) remove_managed "$target" ;;
   esac

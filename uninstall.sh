@@ -7,15 +7,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 LABEL="local.agent-awake"
 
+# Stop the sweep first: it adds hooks to new T3 Code profiles, so it must not run
+# while the hooks are removed.
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
+
 BIN="$ROOT/bin/awake"
 # shellcheck source=scripts/agents.sh
 . "$ROOT/scripts/agents.sh"
 for agent in $AGENTS; do
   agent_uninstall "$agent" || echo "Could not remove the $(agent_label "$agent") hooks; remove them by hand." >&2
 done
-
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
 
 "$ROOT/bin/awake" reset
 rm -f "$HOME/.local/bin/awake"

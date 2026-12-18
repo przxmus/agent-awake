@@ -24,6 +24,8 @@ chmod +x "$WORK/pmset"
 
 export AWAKE_PMSET="$WORK/pmset"
 export AWAKE_SUDO=""
+# The sweep hooks T3 Code's Antigravity profiles; keep it off the real ~/.t3.
+export T3CODE_HOME="$WORK/t3"
 
 setup() {
   export AWAKE_HOME="$WORK/home-$1"
@@ -284,6 +286,61 @@ check "no placeholder left" 0 "$(grep -rl __AWAKE_BIN__ "$fake_home" | wc -l | t
 check "uninstall removes our cline hooks" 0 "$([ -e "$hooks_dir/PreToolUse" ] && echo 1 || echo 0)"
 check "uninstall keeps the user's cline hook" 1 "$([ -e "$hooks_dir/TaskCancel" ] && echo 1 || echo 0)"
 check "uninstall removes plugins" 0 "$(find "$fake_home" -name 'agent-awake.*' | wc -l | tr -d ' ')"
+
+# --- T3 Code ---------------------------------------------------------------
+
+# T3 Code runs `agy acp --gemini-dir <profile>`, and agy reads
+# <profile>/config/hooks.json. One profile per Antigravity instance.
+t3_profiles="$T3CODE_HOME/userdata/providers/antigravity"
+t3_agents() {
+  (
+    HOME="$WORK/t3home" XDG_CONFIG_HOME="" BIN=$AWAKE
+    . "$ROOT/scripts/agents.sh"
+    "$@"
+  )
+}
+present() { t3_agents agent_present t3-antigravity && echo 1 || echo 0; }
+
+check "t3 antigravity absent without profiles" 0 "$(present)"
+mkdir -p "$t3_profiles/new-instance"
+check "t3 profile without a config dir is not counted" 0 "$(present)"
+mkdir -p "$t3_profiles/aaa/config" "$t3_profiles/bbb/config"
+echo '{"mine":{"Stop":[{"command":"echo keep"}]}}' >"$t3_profiles/bbb/config/hooks.json"
+check "t3 antigravity present with a profile" 1 "$(present)"
+t3_agents agent_install t3-antigravity
+check "t3 install hooks every profile" "2 2" \
+  "$(grep -c 'hook antigravity' "$t3_profiles/aaa/config/hooks.json") $(grep -c 'hook antigravity' "$t3_profiles/bbb/config/hooks.json")"
+check "t3 install keeps foreign hooks" 1 "$(grep -c 'echo keep' "$t3_profiles/bbb/config/hooks.json")"
+check "t3 install leaves a profile without config alone" 0 \
+  "$([ -e "$t3_profiles/new-instance/config" ] && echo 1 || echo 0)"
+
+setup t3-sweep 0
+mkdir -p "$t3_profiles/ccc/config"
+"$AWAKE" sweep
+check "sweep hooks a T3 profile added after the install" 2 "$(grep -c 'hook antigravity' "$t3_profiles/ccc/config/hooks.json")"
+"$AWAKE" sweep
+check "sweep doesn't add the hooks twice" 2 "$(grep -c 'hook antigravity' "$t3_profiles/ccc/config/hooks.json")"
+check "sweep leaves a profile without config alone" 0 \
+  "$([ -e "$t3_profiles/new-instance/config" ] && echo 1 || echo 0)"
+
+# The hook as T3 Code's agy runs it: a child of the `agy acp` process.
+setup t3-hook 0
+cp /bin/bash "$WORK/agy" && codesign -s - -f "$WORK/agy" 2>/dev/null
+cmd=$(/usr/bin/plutil -extract agent-awake.PreInvocation.0.command raw -o - "$t3_profiles/aaa/config/hooks.json")
+out=$(echo '{"conversationId":"t3-1","hookEventName":"PreInvocation"}' | "$WORK/agy" -c "$cmd")
+check "t3 antigravity hook replies {}" '{}' "$out"
+check "t3 antigravity hook takes the lock" 1 "$(has_lock antigravity-t3-1)"
+check "t3 antigravity lock records agy's pid" 1 "$(grep -c '^pid=[1-9]' "$AWAKE_HOME/locks/antigravity-t3-1")"
+cmd=$(/usr/bin/plutil -extract agent-awake.Stop.0.command raw -o - "$t3_profiles/aaa/config/hooks.json")
+echo '{"conversationId":"t3-1","hookEventName":"Stop"}' | "$WORK/agy" -c "$cmd" >/dev/null
+check "t3 antigravity Stop releases the lock" 0 "$(lock_count)"
+check "t3 antigravity Stop restores sleep" 0 "$(sleep_state)"
+
+t3_agents agent_uninstall t3-antigravity
+check "t3 uninstall removes a hooks file holding only ours" 0 "$([ -e "$t3_profiles/aaa/config/hooks.json" ] && echo 1 || echo 0)"
+check "t3 uninstall keeps foreign hooks" "0 1" \
+  "$(grep -c 'hook antigravity' "$t3_profiles/bbb/config/hooks.json") $(grep -c 'echo keep' "$t3_profiles/bbb/config/hooks.json")"
+check "t3 uninstall covers profiles hooked by the sweep" 0 "$([ -e "$t3_profiles/ccc/config/hooks.json" ] && echo 1 || echo 0)"
 
 setup mutex-freed 0
 echo '{"session_id":"m-1"}' | "$AWAKE" hook claude on
