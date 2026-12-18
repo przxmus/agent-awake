@@ -625,9 +625,10 @@ check "sweep with a FIFO still restores sleep" 0 "$(sleep_state)"
 check "sweep with a FIFO hooks the other profiles" 2 "$(hooked "$t3_profiles/ok/config/hooks.json")"
 check "FIFO stays a FIFO" 1 "$([ -p "$t3_profiles/fifo/config/hooks.json" ] && echo 1 || echo 0)"
 
-# A stuck hooks sync is cut off and never delays lock cleanup or pmset.
+# A stuck hooks sync is cut off and never delays lock cleanup or pmset. The fake
+# osascript ignores TERM, so the whole worker group has to be killed.
 mkdir -p "$WORK/slowbin"
-printf '#!/bin/bash\nexec sleep 31\n' >"$WORK/slowbin/osascript" && chmod +x "$WORK/slowbin/osascript"
+printf '#!/bin/bash\ntrap "" TERM\nsleep 31\n' >"$WORK/slowbin/osascript" && chmod +x "$WORK/slowbin/osascript"
 setup t3-hang 0
 t3_agents t3_enable_sync
 "$AWAKE" on gone 99999999
@@ -637,6 +638,9 @@ check "a stuck hooks sync is cut off" 1 "$([ $(($(date +%s) - start)) -lt 5 ] &&
 check "a stuck hooks sync doesn't keep stale locks" "0 0" "$(lock_count) $(sleep_state)"
 check "a stuck hooks sync leaves no process behind" 0 "$(pgrep -f 'sleep 31' | wc -l | tr -d ' ')"
 check "a stuck hooks sync frees the hooks lock" 0 "$(lockf -k -s -t 0 "$AWAKE_HOME/hooks.lock" true; echo $?)"
+# A sync that finishes leaves no timer process behind.
+AWAKE_SYNC_TIMEOUT=37 "$AWAKE" sweep
+check "a finished hooks sync leaves no timer behind" 0 "$(pgrep -fx 'sleep 37' | wc -l | tr -d ' ')"
 
 # Hooks lock: a kernel lock. awake's writers take turns, the sweep skips a round
 # instead of waiting, and a holder that dies frees it.

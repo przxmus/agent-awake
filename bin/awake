@@ -190,10 +190,14 @@ turn_ended() {
 }
 
 # Hook agent profiles created after the install: T3 Code makes a new Antigravity
-# profile for every Antigravity instance you add. Never fails the sweep, and gives
-# up after AWAKE_SYNC_TIMEOUT seconds, so a stuck file can't hold up the next one.
+# profile for every Antigravity instance you add. Never fails the sweep. launchd
+# doesn't start the next sweep while this one runs, so a sync that hangs (a file
+# on a stuck mount, say) is stopped after AWAKE_SYNC_TIMEOUT seconds: the worker
+# runs in its own process group, which gets TERM, then KILL a second later. The
+# hooks lock is the kernel's and goes away with the last process holding it.
 sync_hooks() {
-  local pid watchdog
+  local pid i=0 limit=$((${AWAKE_SYNC_TIMEOUT:-20} * 5))
+  set -m
   (
     ROOT=$(repo_root)
     BIN="$ROOT/bin/awake"
@@ -202,15 +206,21 @@ sync_hooks() {
     sync_t3_antigravity
   ) >/dev/null 2>&1 &
   pid=$!
-  (
-    sleep "${AWAKE_SYNC_TIMEOUT:-20}"
-    pkill -TERM -P "$pid" 2>/dev/null
-    kill -TERM "$pid" 2>/dev/null
-  ) >/dev/null 2>&1 &
-  watchdog=$!
-  wait "$pid" 2>/dev/null
-  kill "$watchdog" 2>/dev/null
-  wait "$watchdog" 2>/dev/null
+  set +m
+  # stderr off: bash reports the killed job ("Terminated") on its own.
+  {
+    while kill -0 "$pid"; do
+      if [ "$i" -ge "$limit" ]; then
+        kill -TERM -- "-$pid"
+        sleep 1
+        kill -KILL -- "-$pid"
+        break
+      fi
+      sleep 0.2
+      i=$((i + 1))
+    done
+    wait "$pid"
+  } 2>/dev/null
   return 0
 }
 
