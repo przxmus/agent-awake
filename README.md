@@ -194,8 +194,15 @@ Antigravity in T3 Code doesn't read `~/.gemini/config/hooks.json`. T3 Code gives
 `agy` a separate profile directory for every Antigravity instance, so the installer
 adds awake's hook to each profile, next to any hooks you keep there. The sweep hooks
 profiles of instances you add later within a minute. No restart is needed: `agy`
-reads the hooks at the start of each turn. With `T3CODE_HOME` set, awake looks there
-instead of `~/.t3`.
+reads the hooks at the start of each turn. With `T3CODE_HOME` set when you install,
+awake looks there instead of `~/.t3`, and remembers it in `~/.agent-awake/t3code-home`
+for the sweep and `awake uninstall`.
+
+awake only edits a profile's `hooks.json` when it is a regular file. A symlinked
+`hooks.json` or `config` directory, or anything that isn't a plain file, is skipped
+with a warning; add the hooks to the file it points to by hand. If a profile's
+`hooks.json` can't be parsed, the installer still hooks the other profiles, lists
+the file that failed and exits non-zero.
 
 T3 Code's other providers that wrap a supported agent (Cursor's agent, OpenCode)
 should be covered by that agent's own integration, but haven't been tested.
@@ -270,6 +277,10 @@ and the command prints how to remove it.
 - A custom `CLAUDE_CONFIG_DIR` or `CODEX_HOME` (for example the home path of a Claude
   or Codex instance in T3 Code) has its own hooks file that awake doesn't touch. Add
   the hooks there by hand, or leave the home path empty.
+- awake's own writes to T3 Code's hooks files take turns, and a file that changes
+  while awake merges it is merged again. Antigravity doesn't take part in that: if
+  `agy` rewrites a profile's `hooks.json` in the instant between awake's last check
+  and its rename, `agy`'s change can be lost.
 - If you disable sleep by hand while awake already holds it disabled, awake can't
   tell, and turns sleep back on after the last lock. Run `awake on` instead.
 

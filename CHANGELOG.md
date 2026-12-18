@@ -16,6 +16,13 @@ All notable changes are listed here. The format follows
 - Antigravity threads in T3 Code keep the Mac awake: awake hooks the separate
   Antigravity profiles T3 Code creates, including ones added later (run
   `awake update`)
+- Hooks files keep their permissions, are left untouched when they already hold
+  awake's hooks, and are never replaced through a symlink. A symlinked settings
+  file (dotfiles) is updated in its target; in T3 Code profiles, symlinks and
+  special files are skipped
+- `awake uninstall` keeps settings it didn't write, even under the
+  `agent-awake` hook name, and install and uninstall exit non-zero when a hooks
+  file fails
 - Hook commands end in `|| true`, so a broken or missing `awake` can never block an
   agent (run `awake update` to get the new commands)
 
