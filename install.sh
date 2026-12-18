@@ -79,7 +79,7 @@ for agent in $AGENTS; do
   fi
 done
 # The sweep hooks T3 Code profiles added later, in this T3 Code home.
-t3_save_home || failed=1
+t3_enable_sync || failed=1
 # The next install or uninstall recognizes hooks that call this path, even after
 # the checkout moves.
 { printf '%s\n' "$BIN" >"$(bin_state_file).tmp" && mv -f "$(bin_state_file).tmp" "$(bin_state_file)"; } || failed=1

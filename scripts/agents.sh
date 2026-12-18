@@ -125,33 +125,20 @@ t3_home() {
   echo "${saved:-$HOME/.t3}"
 }
 
-# Serializes awake's own writes to T3 Code's hooks files (install, uninstall,
-# sweep). A directory, created atomically like bin/awake's mutex, holding the
-# owner's pid; a lock whose owner is gone is taken over.
-# hooks_lock [TRIES]: tries every 0.1s, 100 times by default; 1 means don't wait.
+# Serializes awake's own writes to T3 Code's hooks files and the sync state
+# (install, uninstall, sweep). A kernel lock (flock, via /usr/bin/lockf) on file
+# descriptor 9: held until the shell and every child that inherited the
+# descriptor exit or hooks_unlock closes it, so a crashed or killed holder never
+# leaves it behind.
+# hooks_lock SECONDS: waits that long for it; 0 means don't wait.
 hooks_lock() {
-  local lock tries=${1:-100} i=0 owner
-  lock="$(awake_home)/.hooks-lock"
-  mkdir -p "$(awake_home)"
-  until mkdir "$lock" 2>/dev/null; do
-    owner=$(cat "$lock/pid" 2>/dev/null)
-    # Owner gone, or died before writing its pid (lock older than 30s).
-    if { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; } ||
-      { [ -z "$owner" ] && [ -d "$lock" ] && [ $(($(date +%s) - $(stat -f %m "$lock" 2>/dev/null || date +%s))) -gt 30 ]; }; then
-      rm -rf "$lock"
-      continue
-    fi
-    i=$((i + 1))
-    [ "$i" -ge "$tries" ] && return 1
-    sleep 0.1
-  done
-  # The pid of this (sub)shell; $$ would be the parent script's. bash 3.2 has no
-  # $BASHPID.
-  sh -c 'echo $PPID' >"$lock/pid"
+  mkdir -p "$(awake_home)" && exec 9>>"$(awake_home)/hooks.lock" && lockf -s -t "$1" 9 && return 0
+  hooks_unlock
+  return 1
 }
 
 hooks_unlock() {
-  rm -rf "$(awake_home)/.hooks-lock"
+  exec 9>&-
 }
 
 # T3 Code runs Antigravity as `agy acp --gemini-dir <profile>`, with one profile per
@@ -194,29 +181,40 @@ t3_antigravity_each() {
   return 1
 }
 
+lock_busy() {
+  echo "    failed: another awake process holds $(awake_home)/hooks.lock"
+}
+
 # Save the T3 Code home and turn on the sweep's sync, also before T3 Code (or its
-# first Antigravity profile) exists. Run by install.sh.
-t3_save_home() {
-  mkdir -p "$(awake_home)" && t3_home >"$(t3_state_file).tmp" && mv "$(t3_state_file).tmp" "$(t3_state_file)" &&
-    rm -f "$(t3_state_file).removed"
+# first Antigravity profile) exists. Run by install.sh, under the lock.
+t3_enable_sync() {
+  local status=0 state
+  state=$(t3_state_file)
+  hooks_lock 10 || { lock_busy; return 1; }
+  { t3_home >"$state.tmp" && mv -f "$state.tmp" "$state" && rm -f "$state.removed"; } || status=1
+  hooks_unlock
+  return "$status"
 }
 
 install_t3_antigravity() {
   local status=0
-  hooks_lock || { echo "    failed: another awake process holds $(awake_home)/.hooks-lock"; return 1; }
-  t3_save_home
+  hooks_lock 10 || { lock_busy; return 1; }
   t3_antigravity_each add || status=1
   hooks_unlock
   return "$status"
 }
 
 # Called by uninstall.sh after the sweep is stopped. Under the lock, so a sweep
-# that was already running finishes first; removing the state file then keeps a
-# late one from adding the hooks back.
+# that was already running finishes first; with the state file gone, a late one
+# adds nothing back. Fails if the sync couldn't be turned off.
 remove_t3_antigravity() {
-  local status=0
-  hooks_lock || { echo "    failed: another awake process holds $(awake_home)/.hooks-lock"; return 1; }
-  [ -f "$(t3_state_file)" ] && mv -f "$(t3_state_file)" "$(t3_state_file).removed"
+  local status=0 state
+  state=$(t3_state_file)
+  hooks_lock 10 || { lock_busy; return 1; }
+  if [ -e "$state" ] && ! mv -f "$state" "$state.removed"; then
+    echo "    failed: can't rename $state; the sweep would add the hooks back"
+    status=1
+  fi
   t3_antigravity_each remove || status=1
   hooks_unlock
   return "$status"
@@ -225,19 +223,13 @@ remove_t3_antigravity() {
 # Hook T3 Code Antigravity profiles added since the install. Run by `awake sweep`,
 # so a new Antigravity instance in T3 Code is covered within a minute. hooks.js
 # leaves a file that already has exactly awake's hooks untouched. Skips this round
-# if another awake process is writing, and does nothing unless installed.
+# if another awake process holds the lock, and does nothing unless installed.
 sync_t3_antigravity() {
   [ -f "$(t3_state_file)" ] || return 0
-  hooks_lock 1 || return 0
-  # The sweep kills a sync that takes too long; free the lock then too.
-  trap hooks_unlock EXIT
-  trap 'exit 143' TERM
-  # Re-checked under the lock: an uninstall may have finished meanwhile.
-  if [ -f "$(t3_state_file)" ]; then
-    t3_antigravity_each add
-  fi
+  hooks_lock 0 || return 0
+  # Checked again under the lock: an uninstall may have finished meanwhile.
+  [ -f "$(t3_state_file)" ] && t3_antigravity_each add
   hooks_unlock
-  trap - EXIT TERM
 }
 
 # Copy a plugin template into place with the awake path filled in. Leaves a file

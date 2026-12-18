@@ -322,7 +322,7 @@ setup t3-sweep 0
 mkdir -p "$t3_profiles/ccc/config"
 "$AWAKE" sweep
 check "sweep doesn't sync T3 profiles before the install" 0 "$([ -e "$t3_profiles/ccc/config/hooks.json" ] && echo 1 || echo 0)"
-t3_agents t3_save_home
+t3_agents t3_enable_sync
 "$AWAKE" sweep
 check "sweep hooks a T3 profile added after the install" 2 "$(grep -c 'hook antigravity' "$t3_profiles/ccc/config/hooks.json")"
 "$AWAKE" sweep
@@ -615,7 +615,7 @@ check "t3 uninstall leaves symlinks alone" "1 1 $(cat "$secret")" \
 setup t3-fifo 0
 t3_fresh fifo fifo ok
 mkfifo "$t3_profiles/fifo/config/hooks.json"
-t3_agents t3_save_home
+t3_agents t3_enable_sync
 "$AWAKE" on gone 99999999
 start=$(date +%s)
 AWAKE_SYNC_TIMEOUT=5 "$AWAKE" sweep
@@ -629,44 +629,62 @@ check "FIFO stays a FIFO" 1 "$([ -p "$t3_profiles/fifo/config/hooks.json" ] && e
 mkdir -p "$WORK/slowbin"
 printf '#!/bin/bash\nexec sleep 31\n' >"$WORK/slowbin/osascript" && chmod +x "$WORK/slowbin/osascript"
 setup t3-hang 0
-t3_agents t3_save_home
+t3_agents t3_enable_sync
 "$AWAKE" on gone 99999999
 start=$(date +%s)
 PATH="$WORK/slowbin:$PATH" AWAKE_SYNC_TIMEOUT=1 "$AWAKE" sweep
 check "a stuck hooks sync is cut off" 1 "$([ $(($(date +%s) - start)) -lt 5 ] && echo 1 || echo 0)"
 check "a stuck hooks sync doesn't keep stale locks" "0 0" "$(lock_count) $(sleep_state)"
-check "a stuck hooks sync frees the hooks lock" 0 "$(exists "$AWAKE_HOME/.hooks-lock")"
 check "a stuck hooks sync leaves no process behind" 0 "$(pgrep -f 'sleep 31' | wc -l | tr -d ' ')"
+check "a stuck hooks sync frees the hooks lock" 0 "$(lockf -k -s -t 0 "$AWAKE_HOME/hooks.lock" true; echo $?)"
 
-# Hooks lock: awake's writers take turns; the sweep skips a round instead of waiting.
+# Hooks lock: a kernel lock. awake's writers take turns, the sweep skips a round
+# instead of waiting, and a holder that dies frees it.
+hold_lock() {
+  # shellcheck disable=SC2016 # expands in the child shell
+  bash -c 'exec 9>>"$1" && lockf -s -t 0 9 && exec sleep "$2"' _ "$AWAKE_HOME/hooks.lock" "$1" &
+  holder=$!
+  sleep 0.3
+}
 setup t3-lock 0
 t3_fresh lock a
-t3_agents t3_save_home
-sleep 30 &
-holder=$!
-mkdir "$AWAKE_HOME/.hooks-lock" && echo "$holder" >"$AWAKE_HOME/.hooks-lock/pid"
+t3_agents t3_enable_sync
+hold_lock 30
 "$AWAKE" sweep
 check "sweep skips profiles while another writer holds the lock" 0 "$(exists "$t3_profiles/a/config/hooks.json")"
-check "sweep leaves another writer's lock alone" 1 "$(exists "$AWAKE_HOME/.hooks-lock")"
-kill "$holder" 2>/dev/null
+status=0
+t3_agents t3_enable_sync >/dev/null 2>&1 &
+waiter=$!
+sleep 1
+check "install waits while another writer holds the lock" 1 "$(kill -0 "$waiter" 2>/dev/null && echo 1 || echo 0)"
+kill -9 "$holder"
 wait "$holder" 2>/dev/null
+wait "$waiter" || status=$?
+check "a killed holder's lock is freed by the kernel" 0 "$status"
 "$AWAKE" sweep
-check "a lock whose owner died is taken over" 2 "$(hooked "$t3_profiles/a/config/hooks.json")"
-check "sweep frees the hooks lock" 0 "$(exists "$AWAKE_HOME/.hooks-lock")"
+check "sweep hooks the profile once the lock is free" 2 "$(hooked "$t3_profiles/a/config/hooks.json")"
 # Uninstall waits for a writer that holds the lock, then removes the hooks.
-mkdir "$AWAKE_HOME/.hooks-lock" && echo $$ >"$AWAKE_HOME/.hooks-lock/pid"
-(sleep 1 && rm -rf "$AWAKE_HOME/.hooks-lock") &
+hold_lock 1
 t3_agents agent_uninstall t3-antigravity >/dev/null
 check "uninstall waits for the lock, then removes the hooks" 0 "$(exists "$t3_profiles/a/config/hooks.json")"
 wait
 # A sweep after the uninstall (launchd job not stopped yet) adds nothing back.
 "$AWAKE" sweep
 check "sweep after uninstall doesn't add the hooks back" 0 "$(exists "$t3_profiles/a/config/hooks.json")"
+# Uninstall fails if it can't turn off the sweep's sync.
+t3_agents t3_enable_sync
+chmod a-w "$AWAKE_HOME"
+status=0
+out=$(t3_agents agent_uninstall t3-antigravity 2>&1) || status=$?
+chmod u+w "$AWAKE_HOME"
+check "uninstall fails if the sync stays on" "1 1 1" \
+  "$([ "$status" -ne 0 ] && echo 1) $(exists "$AWAKE_HOME/t3code-home") $(printf '%s\n' "$out" | grep -c "can't rename")"
 
 # A custom T3CODE_HOME is saved, so launchd's sweep and a later uninstall find it.
 setup t3-custom-home 0
 t3_fresh custom one
 custom="$T3CODE_HOME"
+t3_agents t3_enable_sync
 t3_agents agent_install t3-antigravity >/dev/null
 check "install saves the T3 Code home" "$custom" "$(cat "$AWAKE_HOME/t3code-home")"
 mkdir -p "$t3_profiles/two/config"
@@ -682,7 +700,7 @@ check "the T3 Code home stays known for a retry" "$custom" "$(unset T3CODE_HOME;
 # "Already hooked" means both exact handlers, not a matching substring.
 setup t3-exact 0
 t3_fresh exact foreign stale hooked
-t3_agents t3_save_home
+t3_agents t3_enable_sync
 cat >"$t3_profiles/foreign/config/hooks.json" <<'JSON'
 {"mine":{"PreInvocation":[{"command":"echo hook antigravity on"}]}}
 JSON
