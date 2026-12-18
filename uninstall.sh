@@ -28,6 +28,9 @@ for agent in $AGENTS; do
   fi
 done
 
+# Every hook is gone: no awake path needs recognizing any more.
+[ "$failed" != 0 ] || rm -f "$(bin_state_file)"
+
 "$ROOT/bin/awake" reset
 rm -f "$HOME/.local/bin/awake"
 

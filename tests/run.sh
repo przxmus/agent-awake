@@ -782,5 +782,46 @@ echo saved >"$cfg.agent-awake-bak"
 hj remove claude "$cfg" follow "$AWAKE" 2>/dev/null
 check "a leftover backup blocks the write" "5 saved" "$(grep -c 'hook claude' "$cfg") $(cat "$cfg.agent-awake-bak")"
 
+# The real install.sh / uninstall.sh in a fake home (sudo and launchctl
+# stubbed). Moving the checkout, then failing the install, must keep the old
+# path known, so a retry replaces its hooks and an uninstall removes them all.
+mkdir -p "$WORK/stubs"
+printf '#!/bin/sh\nexit 0\n' >"$WORK/stubs/sudo"
+# shellcheck disable=SC2016 # $1 belongs to the stub
+printf '#!/bin/sh\n[ "$1" != print ]\n' >"$WORK/stubs/launchctl"
+chmod +x "$WORK/stubs/sudo" "$WORK/stubs/launchctl"
+mv_home="$WORK/movehome"
+mkdir -p "$mv_home/.claude" "$WORK/t3-move" "$WORK/co/old"
+echo '{"theme":"dark"}' >"$mv_home/.claude/settings.json"
+cp -R "$ROOT/bin" "$ROOT/scripts" "$ROOT/integrations" "$ROOT/install.sh" "$ROOT/uninstall.sh" "$ROOT/VERSION" "$WORK/co/old/"
+in_fake_home() {
+  HOME=$mv_home XDG_CONFIG_HOME="" AWAKE_HOME="$mv_home/.agent-awake" T3CODE_HOME="$WORK/t3-move" \
+    PATH="$WORK/stubs:$PATH" "$@"
+}
+claude_cmds() { grep -c "$1/bin/awake' hook claude" "$mv_home/.claude/settings.json"; }
+in_fake_home "$WORK/co/old/install.sh" >/dev/null 2>&1
+check "install records its path" "$WORK/co/old/bin/awake" "$(cat "$mv_home/.agent-awake/bin-path")"
+mv "$WORK/co/old" "$WORK/co/new"
+chmod 444 "$mv_home/.claude/settings.json"
+status=0
+in_fake_home "$WORK/co/new/install.sh" >/dev/null 2>&1 || status=$?
+check "install after a move fails on a read-only config" "1 5 0" \
+  "$([ "$status" -ne 0 ] && echo 1 || echo 0) $(claude_cmds "$WORK/co/old") $(claude_cmds "$WORK/co/new")"
+check "a failed install keeps the old path and adds the new one" "$WORK/co/old/bin/awake $WORK/co/new/bin/awake" \
+  "$(tr '\n' ' ' <"$mv_home/.agent-awake/bin-path" | sed 's/ $//')"
+chmod 644 "$mv_home/.claude/settings.json"
+in_fake_home "$WORK/co/new/install.sh" >/dev/null 2>&1
+check "a retried install replaces the old hooks" "0 5" "$(claude_cmds "$WORK/co/old") $(claude_cmds "$WORK/co/new")"
+check "a successful install forgets old paths" "$WORK/co/new/bin/awake" "$(cat "$mv_home/.agent-awake/bin-path")"
+# Failed again after another move: uninstall still knows both paths.
+mv "$WORK/co/new" "$WORK/co/third"
+chmod 444 "$mv_home/.claude/settings.json"
+in_fake_home "$WORK/co/third/install.sh" >/dev/null 2>&1
+chmod 644 "$mv_home/.claude/settings.json"
+in_fake_home "$WORK/co/third/uninstall.sh" >/dev/null 2>&1
+check "uninstall after a failed install removes every awake hook" "0 0 dark" \
+  "$(claude_cmds "$WORK/co/new") $(claude_cmds "$WORK/co/third") $(grep -o dark "$mv_home/.claude/settings.json")"
+check "a successful uninstall drops the recorded paths" 0 "$(exists "$mv_home/.agent-awake/bin-path")"
+
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

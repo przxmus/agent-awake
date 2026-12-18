@@ -23,7 +23,9 @@ All notable changes are listed here. The format follows
   with mode 0600. A symlinked settings file (dotfiles) is updated in its target,
   and stays when awake's hooks were all it held; in T3 Code profiles, symlinks and special files are skipped
 - awake only recognizes hooks it wrote itself: the exact command, for that agent,
-  from this install's `awake` path or the previous one (a moved checkout).
+  from this install's `awake` path or an earlier one (a moved checkout). Earlier
+  paths are kept in `~/.agent-awake/bin-path` until an install has replaced all
+  their hooks or an uninstall has removed them, so a failed install can be retried.
   Handlers of other programs, even ones named `awake`, are never touched
 - `awake uninstall` keeps settings it didn't write, even under the
   `agent-awake` hook name (such as `"enabled": false`), and install and uninstall

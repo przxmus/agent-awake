@@ -81,20 +81,37 @@ cline_extension_installed() {
 }
 
 # hooks_js add|remove TOOL FILE follow|strict: awake's paths go last, the current
-# one first, then the one the last install recorded if it differs (a moved
-# checkout), so its handlers are recognized and replaced. SIGXFSZ is ignored
+# one first, then every other one recorded by earlier installs (a moved
+# checkout), so their handlers are recognized and replaced. SIGXFSZ is ignored
 # so a write over a file-size limit fails (and is undone) instead of killing
 # osascript halfway through it.
 hooks_js() {
-  local old
-  old=$(head -n 1 "$(bin_state_file)" 2>/dev/null)
+  local old olds=()
+  while IFS= read -r old; do
+    [ -n "$old" ] && [ "$old" != "$BIN" ] && olds+=("$old")
+  done < <(cat "$(bin_state_file)" 2>/dev/null)
   (
     trap '' XFSZ
-    if [ -n "$old" ] && [ "$old" != "$BIN" ]; then
-      exec osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN" "$old"
-    fi
-    exec osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN"
+    exec osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN" ${olds[@]+"${olds[@]}"}
   )
+}
+
+# bin_state_save PATH...: records these awake paths, one per line, replacing
+# the list (written to a temporary file, then renamed).
+bin_state_save() {
+  local f
+  f=$(bin_state_file)
+  mkdir -p "$(dirname "$f")" && printf '%s\n' "$@" >"$f.tmp" && mv -f "$f.tmp" "$f"
+}
+
+# bin_state_add PATH: adds this awake path to the recorded ones, keeping them.
+bin_state_add() {
+  local f old list=()
+  f=$(bin_state_file)
+  while IFS= read -r old; do
+    [ -n "$old" ] && [ "$old" != "$1" ] && list+=("$old")
+  done < <(cat "$f" 2>/dev/null)
+  bin_state_save ${list[@]+"${list[@]}"} "$1"
 }
 
 # awake's state directory (bin/awake uses the same default).
@@ -102,7 +119,9 @@ awake_home() {
   echo "${AWAKE_HOME:-$HOME/.agent-awake}"
 }
 
-# The awake path the hooks call, recorded by install.sh.
+# Every awake path the hooks may call, one per line, recorded by install.sh. Old
+# paths (a moved checkout) are dropped only once an install or uninstall has
+# replaced or removed all their hooks.
 bin_state_file() {
   echo "$(awake_home)/bin-path"
 }
