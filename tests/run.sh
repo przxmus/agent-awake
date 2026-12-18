@@ -425,5 +425,80 @@ printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s"}]}]}}' "'$A
 osascript -l JavaScript "$ROOT/scripts/hooks.js" remove claude "$cfg" ""
 check "hooks from older installs are recognized" 0 "$(grep -c 'hook claude' "$cfg")"
 
+# --- hooks.js file handling ------------------------------------------------
+
+is_link() { [ -L "$1" ] && echo 1 || echo 0; }
+exists() { [ -e "$1" ] && echo 1 || echo 0; }
+hj() { osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@"; }
+
+# A symlinked config (a dotfiles setup) is updated in its target, never replaced.
+secret="$WORK/secret.json"
+echo '{"secret":true}' >"$secret" && chmod 600 "$secret"
+target="$WORK/dotfiles-settings.json"
+echo '{"theme":"dark"}' >"$target" && chmod 600 "$target"
+ln -sf "$target" "$WORK/linked-settings.json"
+hj add claude "$WORK/linked-settings.json" "$AWAKE"
+check "symlinked settings stay a symlink" 1 "$(is_link "$WORK/linked-settings.json")"
+check "symlinked settings target gets the hooks" 5 "$(grep -c 'hook claude' "$target")"
+check "symlinked settings target keeps its mode" 600 "$(stat -f %Lp "$target")"
+ln -sf "$WORK/gone.json" "$WORK/dangling-settings.json"
+hj add claude "$WORK/dangling-settings.json" "$AWAKE" 2>/dev/null
+check "dangling settings symlink is left alone" "1 0" "$(is_link "$WORK/dangling-settings.json") $(exists "$WORK/gone.json")"
+cfg="$WORK/strict-link.json"
+ln -sf "$secret" "$cfg"
+status=0
+hj add antigravity "$cfg" "$AWAKE" strict 2>/dev/null || status=$?
+check "strict mode rejects a symlink" "1 1 {\"secret\":true}" "$([ "$status" -ne 0 ] && echo 1) $(is_link "$cfg") $(cat "$secret")"
+
+# Modes, special files, and files that need no change.
+cfg="$WORK/private.json"
+echo '{}' >"$cfg" && chmod 600 "$cfg"
+hj add windsurf "$cfg" "$AWAKE"
+check "a rewritten file keeps its mode" 600 "$(stat -f %Lp "$cfg")"
+touch -t 202001010000 "$cfg"
+before=$(stat -f '%i %m' "$cfg")
+hj add windsurf "$cfg" "$AWAKE"
+check "a file that already has the hooks is not rewritten" "$before" "$(stat -f '%i %m' "$cfg")"
+mkfifo "$WORK/fifo.json"
+status=0
+hj add claude "$WORK/fifo.json" "$AWAKE" 2>/dev/null || status=$?
+check "a FIFO is refused, not read" "1 1" "$([ "$status" -ne 0 ] && echo 1) $([ -p "$WORK/fifo.json" ] && echo 1)"
+
+# Lost updates: a file another program writes while hooks.js merges is merged again.
+cfg="$WORK/race.json"
+echo '{"first":1}' >"$cfg"
+AGENT_AWAKE_TEST_RACE="echo '{\"first\":1,\"second\":2}' >'$cfg'" hj add antigravity "$cfg" "$AWAKE" strict
+check "a write during the merge is kept" "1 1 2" \
+  "$(grep -c '"first"' "$cfg") $(grep -c '"second"' "$cfg") $(grep -c 'hook antigravity' "$cfg")"
+check "no temp file is left behind" 0 "$(find "$WORK" -maxdepth 1 -name '.race.json.*' | wc -l | tr -d ' ')"
+
+# Exact handlers: a lookalike command isn't ours; a partial install is completed.
+cfg="$WORK/lookalike.json"
+echo '{"mine":{"PreInvocation":[{"command":"echo hook antigravity on"}]}}' >"$cfg"
+hj add antigravity "$cfg" "$AWAKE"
+check "a lookalike foreign command doesn't count as ours" "3 1" \
+  "$(grep -c 'hook antigravity' "$cfg") $(grep -c 'echo hook antigravity on' "$cfg")"
+cfg="$WORK/partial.json"
+printf '{"agent-awake":{"PreInvocation":[{"type":"command","command":"%s","timeout":5}]}}\n' \
+  "'$AWAKE' hook antigravity on || true" >"$cfg"
+hj add antigravity "$cfg" "$AWAKE"
+check "a missing handler is added, the present one kept once" "1 1" \
+  "$(grep -c 'hook antigravity on' "$cfg") $(grep -c 'hook antigravity off' "$cfg")"
+
+# Remove keeps settings it didn't write, even under our hook's name.
+cfg="$WORK/enabled.json"
+echo '{"agent-awake":{"enabled":false}}' >"$cfg"
+hj remove antigravity "$cfg" ""
+check "remove keeps a file with only our hook's enabled flag" '{"agent-awake":{"enabled":false}}' "$(cat "$cfg")"
+echo '{"agent-awake":{"Stop":[]}}' >"$cfg"
+hj remove antigravity "$cfg" ""
+check "remove keeps an empty list it didn't empty" '{"agent-awake":{"Stop":[]}}' "$(cat "$cfg")"
+echo '{"hooks":{}}' >"$cfg"
+hj remove cursor "$cfg" ""
+check "remove keeps an empty hooks map it didn't empty" '{"hooks":{}}' "$(cat "$cfg")"
+hj add antigravity "$cfg" "$AWAKE"
+hj remove antigravity "$cfg" ""
+check "remove still drops what it emptied" '{"hooks":{}}' "$(tr -d ' \n' <"$cfg")"
+
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

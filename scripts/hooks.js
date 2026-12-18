@@ -1,7 +1,13 @@
 // Add or remove awake hooks in an agent's JSON hooks config.
-// usage: osascript -l JavaScript hooks.js <add|remove> <tool> <config.json> <awake-bin>
+// usage: osascript -l JavaScript hooks.js <add|remove> <tool> <config.json> <awake-bin> [strict]
 // tools: claude, codex, devin, antigravity, cursor, windsurf
+// strict: the config file and its directory must not be symlinks (it is skipped
+// with an error otherwise), and the directory must already exist. Without it a
+// symlinked config file is followed and its target updated.
 ObjC.import('Foundation');
+ObjC.import('stdio');
+ObjC.import('unistd');
+ObjC.import('stdlib');
 
 // Event -> lock action, per tool.
 const EVENTS = {
@@ -31,19 +37,65 @@ const EVENTS = {
 };
 
 const NAME = 'agent-awake';
+const fm = $.NSFileManager.defaultManager;
 
 function fail(message) {
   throw new Error(message);
 }
 
-// {} for a missing file. An existing file that can't be read or parsed is an
-// error, so it is never overwritten or deleted.
-function readJson(path) {
-  if (!$.NSFileManager.defaultManager.fileExistsAtPath(path)) return {};
+// Thrown when the file changed between our read and our write.
+class Changed extends Error {}
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// --- files ---------------------------------------------------------------
+
+// lstat: the entry itself, not a symlink's target. null when missing.
+function lstat(path) {
+  const a = fm.attributesOfItemAtPathError(path, null);
+  if (a.isNil()) return null;
+  return {
+    type: ObjC.unwrap(a.fileType),
+    mode: Number(a.filePosixPermissions),
+    mtime: Number(a.fileModificationDate.timeIntervalSince1970),
+  };
+}
+
+function readText(path) {
   const text = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
   if (text.isNil()) fail(`can't read ${path}; left unchanged`);
-  const raw = ObjC.unwrap(text);
-  if (!raw.trim()) return {};
+  return ObjC.unwrap(text);
+}
+
+// The file as found: { stat, raw }. Only regular files are read: a FIFO or device
+// would block or never end. In strict mode a symlink is an error.
+function load(path, strict) {
+  const dir = $(path).stringByDeletingLastPathComponent.js;
+  if (strict) {
+    const d = lstat(dir);
+    if (!d || d.type !== 'NSFileTypeDirectory') fail(`${dir} is not a directory (or is a symlink); skipped`);
+  }
+  const stat = lstat(path);
+  if (!stat) return { stat: null, raw: null };
+  if (stat.type === 'NSFileTypeSymbolicLink') fail(`${path} is a symlink; skipped`);
+  if (stat.type !== 'NSFileTypeRegular') fail(`${path} is not a regular file; left unchanged`);
+  return { stat, raw: readText(path) };
+}
+
+// Outside strict mode a symlinked config (a dotfiles repo, say) is followed, and the
+// file it points to is updated in place of the link. A dangling one is an error.
+function resolve(path, strict) {
+  const stat = lstat(path);
+  if (strict || !stat || stat.type !== 'NSFileTypeSymbolicLink') return path;
+  if (!fm.fileExistsAtPath(path)) fail(`${path} is a dangling symlink; left unchanged`);
+  return $(path).stringByResolvingSymlinksInPath.js;
+}
+
+// {} for a missing or empty file. A file that can't be parsed is an error, so it
+// is never overwritten or deleted.
+function parse(path, raw) {
+  if (raw === null || !raw.trim()) return {};
   let data;
   try {
     data = JSON.parse(raw);
@@ -54,14 +106,53 @@ function readJson(path) {
   return data;
 }
 
-function writeJson(path, data) {
-  const dir = $(path).stringByDeletingLastPathComponent;
-  $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, $(), null);
-  const ok = $(JSON.stringify(data, null, 2) + '\n').writeToFileAtomicallyEncodingError(path, true, $.NSUTF8StringEncoding, null);
-  if (!ok) fail(`can't write ${path}`);
+// Tests only: a shell command run once, just before the check below, to simulate
+// another writer.
+let raceHook = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey('AGENT_AWAKE_TEST_RACE'));
+
+// Throws Changed if the file isn't what load() saw: someone else wrote it since.
+function unchanged(path, file) {
+  if (raceHook) {
+    $.system(raceHook);
+    raceHook = undefined;
+  }
+  const now = lstat(path);
+  if (!file.stat) {
+    if (now) throw new Changed();
+    return;
+  }
+  if (!now || now.type !== file.stat.type || now.mtime !== file.stat.mtime) throw new Changed();
+  if (now.type === 'NSFileTypeRegular' && readText(path) !== file.raw) throw new Changed();
 }
 
-const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+function writeJson(path, data, file, strict) {
+  const text = JSON.stringify(data, null, 2) + '\n';
+  const dir = $(path).stringByDeletingLastPathComponent;
+  if (!strict) fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, $(), null);
+  // Write a temp file next to it with the old file's mode, check nobody changed the
+  // file meanwhile, then rename it over the old one.
+  const mode = file.stat ? file.stat.mode : 0o644;
+  const name = $(path).lastPathComponent.js;
+  const tmp = `${dir.js}/.${name}.agent-awake-${$.getpid()}.tmp`;
+  const bytes = $(text).dataUsingEncoding($.NSUTF8StringEncoding);
+  fm.removeItemAtPathError(tmp, null);
+  if (!fm.createFileAtPathContentsAttributes(tmp, bytes, $({ NSFilePosixPermissions: mode }))) fail(`can't write ${path}`);
+  fm.setAttributesOfItemAtPathError($({ NSFilePosixPermissions: mode }), tmp, null);
+  try {
+    unchanged(path, file);
+    if ($.rename(tmp, path) !== 0) fail(`can't replace ${path}`);
+  } catch (e) {
+    fm.removeItemAtPathError(tmp, null);
+    throw e;
+  }
+}
+
+function removeFile(path, file) {
+  unchanged(path, file);
+  if (!fm.removeItemAtPathError(path, null)) fail(`can't delete ${path}`);
+}
+
+// --- merging -------------------------------------------------------------
 
 // Only the exact commands awake generates: '<path>/awake' hook <tool> on|off,
 // with or without the trailing `|| true` (older installs).
@@ -73,6 +164,58 @@ const shellQuote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
 // for one, treats exit code 2 (bash's syntax-error code) as "block this tool call".
 const command = (bin, tool, action) => `${shellQuote(bin)} hook ${tool} ${action} || true`;
 
+// The handler awake wants per event: { Event: handler }, empty when removing.
+function wanted(mode, tool, bin, handler) {
+  const want = {};
+  if (mode === 'add') for (const [event, action] of Object.entries(EVENTS[tool])) want[event] = handler(command(bin, tool, action));
+  return want;
+}
+
+// Brings each event list in `map` in line with `want`: awake's entries are dropped,
+// except one exact copy of the wanted entry, which stays where it is; a missing one
+// is appended. `prune(entry, wantedEntry)` returns 'keep', 'drop', or 'foreign'
+// (left alone). A list is deleted only when dropping our entries emptied it, so
+// foreign settings stay as they are. Returns how many entries were dropped.
+function sync(map, want, prune, where) {
+  let dropped = 0;
+  for (const event of Object.keys(map)) {
+    if (!Array.isArray(map[event])) continue;
+    let kept = false;
+    let removed = 0;
+    map[event] = map[event].filter((entry) => {
+      const verdict = prune(entry, kept ? undefined : want[event]);
+      if (verdict === 'foreign') return true;
+      if (verdict === 'keep') return (kept = true);
+      removed++;
+      return false;
+    });
+    if (kept) want = { ...want, [event]: undefined };
+    if (removed && map[event].length === 0) delete map[event];
+    dropped += removed;
+  }
+  for (const [event, entry] of Object.entries(want)) {
+    if (entry === undefined) continue;
+    if (map[event] !== undefined && !Array.isArray(map[event])) fail(`unexpected ${where}.${event}; left unchanged`);
+    (map[event] = map[event] || []).push(entry);
+  }
+  return dropped;
+}
+
+// Flat handler lists: the entry is the handler.
+function pruneHandler(h, want) {
+  if (!isOurs(h)) return 'foreign';
+  return want && same(h, want) ? 'keep' : 'drop';
+}
+
+// Claude Code groups: { matcher?, hooks: [handler] }. Our handlers are stripped
+// from a group that also holds foreign ones.
+function pruneGroup(group, want) {
+  if (!isObject(group) || !Array.isArray(group.hooks) || !group.hooks.some(isOurs)) return 'foreign';
+  if (want && same(group, want)) return 'keep';
+  group.hooks = group.hooks.filter((h) => !isOurs(h));
+  return group.hooks.length ? 'foreign' : 'drop';
+}
+
 // The event map under config.hooks, created on add. Anything else is an error.
 function hooksMap(config, mode, path) {
   if (config.hooks === undefined) return mode === 'add' ? {} : null;
@@ -80,105 +223,86 @@ function hooksMap(config, mode, path) {
   return config.hooks;
 }
 
-function setHooks(config, hooks) {
+// Claude Code style (grouped) and Cursor / Windsurf style (flat) under config.hooks.
+function underHooks(config, mode, path, want, prune) {
+  const hooks = hooksMap(config, mode, path);
+  if (!hooks) return;
+  const dropped = sync(hooks, want, prune, `hooks in ${path}`);
   if (Object.keys(hooks).length) config.hooks = hooks;
-  else delete config.hooks;
-}
-
-// Claude Code style: grouped handlers under config.hooks.
-function grouped(config, mode, tool, bin, path) {
-  const hooks = hooksMap(config, mode, path);
-  if (!hooks) return;
-  for (const event of Object.keys(hooks)) {
-    if (!Array.isArray(hooks[event])) continue;
-    hooks[event] = hooks[event].filter((group) => {
-      if (!isObject(group) || !Array.isArray(group.hooks) || !group.hooks.some(isOurs)) return true;
-      group.hooks = group.hooks.filter((h) => !isOurs(h));
-      return group.hooks.length > 0;
-    });
-    if (hooks[event].length === 0) delete hooks[event];
-  }
-  if (mode === 'add') {
-    for (const [event, action] of Object.entries(EVENTS[tool])) {
-      if (hooks[event] !== undefined && !Array.isArray(hooks[event])) fail(`unexpected hooks.${event} in ${path}; left unchanged`);
-      (hooks[event] = hooks[event] || []).push({
-        hooks: [{ type: 'command', command: command(bin, tool, action), timeout: 3 }],
-      });
-    }
-  }
-  setHooks(config, hooks);
-}
-
-// Cursor / Windsurf style: flat handler lists under config.hooks.
-function flat(config, mode, tool, bin, path, extra) {
-  const hooks = hooksMap(config, mode, path);
-  if (!hooks) return;
-  for (const event of Object.keys(hooks)) {
-    if (!Array.isArray(hooks[event]) || !hooks[event].some(isOurs)) continue;
-    hooks[event] = hooks[event].filter((h) => !isOurs(h));
-    if (hooks[event].length === 0) delete hooks[event];
-  }
-  if (mode === 'add') {
-    for (const [event, action] of Object.entries(EVENTS[tool])) {
-      if (hooks[event] !== undefined && !Array.isArray(hooks[event])) fail(`unexpected hooks.${event} in ${path}; left unchanged`);
-      (hooks[event] = hooks[event] || []).push({ command: command(bin, tool, action), ...extra });
-    }
-  }
-  setHooks(config, hooks);
+  else if (dropped) delete config.hooks;
 }
 
 // Antigravity: our handlers live in a named hook, "agent-awake". Handlers someone
-// else put there are kept.
-function named(config, mode, tool, bin, path) {
+// else put there are kept, and so is the hook itself unless removing ours left
+// nothing in it but "enabled".
+function named(config, mode, path, want) {
+  if (config[NAME] === undefined && mode !== 'add') return;
   const spec = config[NAME] === undefined ? {} : config[NAME];
   if (!isObject(spec)) fail(`unexpected "${NAME}" in ${path}; left unchanged`);
-  for (const event of Object.keys(spec)) {
-    if (!Array.isArray(spec[event])) continue;
-    spec[event] = spec[event].filter((h) => !isOurs(h));
-    if (spec[event].length === 0) delete spec[event];
-  }
-  if (mode === 'add') {
-    for (const [event, action] of Object.entries(EVENTS[tool])) {
-      if (spec[event] !== undefined && !Array.isArray(spec[event])) fail(`unexpected ${NAME}.${event} in ${path}; left unchanged`);
-      (spec[event] = spec[event] || []).push({ type: 'command', command: command(bin, tool, action), timeout: 5 });
-    }
-  }
+  const dropped = sync(spec, want, pruneHandler, `${NAME} in ${path}`);
   const left = Object.keys(spec).filter((k) => k !== 'enabled');
-  if (left.length) config[NAME] = spec;
-  else delete config[NAME];
+  if (mode === 'remove' && dropped && !left.length) delete config[NAME];
+  else config[NAME] = spec;
 }
 
-function run(argv) {
-  const [mode, tool, path, bin] = argv;
-  if (!EVENTS[tool]) fail(`unknown tool: ${tool}`);
-  if (mode === 'remove' && !$.NSFileManager.defaultManager.fileExistsAtPath(path)) return;
-  const config = readJson(path);
-  const before = JSON.stringify(config);
-
+// Applies the change to a parsed config, in place.
+function merge(config, mode, tool, bin, path) {
   switch (tool) {
     case 'antigravity':
-      named(config, mode, tool, bin, path);
+      named(config, mode, path, wanted(mode, tool, bin, (c) => ({ type: 'command', command: c, timeout: 5 })));
       break;
     case 'cursor':
-      flat(config, mode, tool, bin, path, { timeout: 3 });
-      if (config.hooks && config.version === undefined) config.version = 1;
+      underHooks(config, mode, path, wanted(mode, tool, bin, (c) => ({ command: c, timeout: 3 })), pruneHandler);
+      if (mode === 'add' && config.version === undefined) config.version = 1;
       break;
     case 'windsurf':
-      flat(config, mode, tool, bin, path, { show_output: false });
+      underHooks(config, mode, path, wanted(mode, tool, bin, (c) => ({ command: c, show_output: false })), pruneHandler);
       break;
     default:
-      grouped(config, mode, tool, bin, path);
+      underHooks(
+        config,
+        mode,
+        path,
+        wanted(mode, tool, bin, (c) => ({ hooks: [{ type: 'command', command: c, timeout: 3 }] })),
+        pruneGroup,
+      );
   }
+}
 
-  if (mode === 'remove' && JSON.stringify(config) === before) return;
+function attempt(mode, tool, link, bin, strict) {
+  // Nothing to remove from a missing file (or a dangling link).
+  if (mode === 'remove' && !strict && !fm.fileExistsAtPath(link)) return;
+  const path = resolve(link, strict);
+  const file = load(path, strict);
+  if (mode === 'remove' && file.raw === null) return;
+  const config = parse(path, file.raw);
+  const before = JSON.stringify(config);
+  merge(config, mode, tool, bin, path);
+  // Nothing to do: the file is left exactly as it is.
+  if (JSON.stringify(config) === before) return;
 
   // A hooks-only file (Antigravity, Cursor, Windsurf) that held nothing but ours
   // goes away. Settings files that hold other things (Claude, Codex, Devin) stay.
+  // Only reached when something of ours was dropped.
   const hooksOnly = ['antigravity', 'cursor', 'windsurf'].includes(tool);
   const keys = Object.keys(config).filter((k) => !(tool === 'cursor' && k === 'version' && !config.hooks));
-  if (mode === 'remove' && hooksOnly && keys.length === 0) {
-    $.NSFileManager.defaultManager.removeItemAtPathError(path, null);
-    return;
+  if (mode === 'remove' && hooksOnly && keys.length === 0) return removeFile(path, file);
+  writeJson(path, config, file, strict);
+}
+
+function run(argv) {
+  const [mode, tool, path, bin, flag] = argv;
+  if (!EVENTS[tool]) fail(`unknown tool: ${tool}`);
+  if (mode !== 'add' && mode !== 'remove') fail(`unknown mode: ${mode}`);
+  const strict = flag === 'strict';
+  // Someone else (the agent, the user) wrote the file while we merged: start over
+  // from what is there now.
+  for (let i = 0; ; i++) {
+    try {
+      return attempt(mode, tool, path, bin, strict);
+    } catch (e) {
+      if (!(e instanceof Changed)) throw e;
+      if (i >= 2) fail(`${path} keeps changing; left unchanged, try again`);
+    }
   }
-  writeJson(path, config);
 }
