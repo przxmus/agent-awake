@@ -17,10 +17,11 @@ All notable changes are listed here. The format follows
   Antigravity profiles T3 Code creates, including ones added later (run
   `awake update`)
 - Hooks files are rewritten in place, keeping their owner, group, mode, ACL and
-  extended attributes, and are left untouched when they already hold awake's
-  hooks. New ones are created with mode 0600. A symlinked settings file
-  (dotfiles) is updated in its target, and stays when awake's hooks were all it
-  held; in T3 Code profiles, symlinks and special files are skipped
+  extended attributes; a write that fails partway is undone from a backup
+  (`<file>.agent-awake-bak`), so the file is never left half-written. They are
+  left untouched when they already hold awake's hooks. New ones are created
+  with mode 0600. A symlinked settings file (dotfiles) is updated in its target,
+  and stays when awake's hooks were all it held; in T3 Code profiles, symlinks and special files are skipped
 - awake only recognizes hooks it wrote itself: the exact command, for that agent,
   from this install's `awake` path or the previous one (a moved checkout).
   Handlers of other programs, even ones named `awake`, are never touched

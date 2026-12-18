@@ -82,15 +82,19 @@ cline_extension_installed() {
 
 # hooks_js add|remove TOOL FILE follow|strict: awake's paths go last, the current
 # one first, then the one the last install recorded if it differs (a moved
-# checkout), so its handlers are recognized and replaced.
+# checkout), so its handlers are recognized and replaced. SIGXFSZ is ignored
+# so a write over a file-size limit fails (and is undone) instead of killing
+# osascript halfway through it.
 hooks_js() {
   local old
   old=$(head -n 1 "$(bin_state_file)" 2>/dev/null)
-  if [ -n "$old" ] && [ "$old" != "$BIN" ]; then
-    osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN" "$old"
-  else
-    osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN"
-  fi
+  (
+    trap '' XFSZ
+    if [ -n "$old" ] && [ "$old" != "$BIN" ]; then
+      exec osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN" "$old"
+    fi
+    exec osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@" "$BIN"
+  )
 }
 
 # awake's state directory (bin/awake uses the same default).

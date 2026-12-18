@@ -750,5 +750,37 @@ check "uninstall keeps a file with only our hook's enabled flag" '{"agent-awake"
 check "uninstall keeps an empty list it didn't empty" '{"agent-awake":{"Stop":[]}}' \
   "$(cat "$t3_profiles/emptystop/config/hooks.json")"
 
+# --- failed writes and failed installs ------------------------------------
+
+# A write that fails partway (here: over a 1 KiB file-size limit) leaves the
+# file as it was, keeps its inode, and leaves no backup behind.
+cfg="$WORK/fsize/settings.json"
+mkdir -p "$WORK/fsize"
+{
+  printf '{"keep":"'
+  head -c 900 /dev/zero | tr '\0' x
+  printf '"}\n'
+} >"$cfg"
+before=$(cat "$cfg")
+inode=$(stat -f %i "$cfg")
+status=0
+(
+  HOME="$WORK/fsize-home" XDG_CONFIG_HOME="" BIN=$AWAKE AWAKE_HOME="$WORK/fsize-state"
+  . "$ROOT/scripts/agents.sh"
+  ulimit -f 1
+  hooks_js add claude "$cfg" follow
+) 2>/dev/null || status=$?
+check "a write over the file-size limit fails" 1 "$([ "$status" -ne 0 ] && echo 1 || echo 0)"
+check "a failed write leaves the file as it was" "$before" "$(cat "$cfg")"
+check "a failed write keeps the inode" "$inode" "$(stat -f %i "$cfg")"
+check "a failed write leaves no backup" 0 "$(exists "$cfg.agent-awake-bak")"
+hj add claude "$cfg" follow "$AWAKE"
+check "the write succeeds without the limit" "5 1 0" \
+  "$(grep -c 'hook claude' "$cfg") $(grep -c '"keep"' "$cfg") $(exists "$cfg.agent-awake-bak")"
+# A backup left by an earlier write that couldn't be undone is never overwritten.
+echo saved >"$cfg.agent-awake-bak"
+hj remove claude "$cfg" follow "$AWAKE" 2>/dev/null
+check "a leftover backup blocks the write" "5 saved" "$(grep -c 'hook claude' "$cfg") $(cat "$cfg.agent-awake-bak")"
+
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

@@ -284,7 +284,10 @@ and the command prints how to remove it.
   Code's hooks files take turns under a kernel lock (`~/.agent-awake/hooks.lock`).
   Agents don't take that lock: if one rewrites its `hooks.json` in the instant
   between awake's last check and its write, one of the two changes can be lost.
-  The write itself isn't atomic either; these files are a few hundred bytes.
+  The write itself isn't atomic either: awake first copies the file to
+  `<file>.agent-awake-bak` (mode 0600) and writes the original back if the write
+  fails (a full disk, say). Should even that fail, the error names the backup,
+  and awake won't write that file again until you've checked and deleted it.
 - If you disable sleep by hand while awake already holds it disabled, awake can't
   tell, and turns sleep back on after the last lock. Run `awake on` instead.
 

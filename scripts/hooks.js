@@ -53,8 +53,11 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 //
 // An existing file is rewritten in place: same inode, so its owner, group, mode,
 // ACL and extended attributes stay as they are, and a chmod made meanwhile isn't
-// undone. The write isn't atomic; these files are a few hundred bytes. Only a
-// missing file is created, exclusively, with mode 0600.
+// undone. The write isn't atomic, so the original bytes are first copied to a
+// sibling backup (<file>.agent-awake-bak, created exclusively with mode 0600) and
+// written back if the write fails (a full disk, a file-size limit); the backup is
+// deleted once the file holds either the new or the old content. Only a missing
+// file is created, exclusively, with mode 0600.
 
 // lstat: the entry itself, not a symlink's target. null when missing.
 function lstat(path) {
@@ -113,21 +116,69 @@ function reopen(path, file) {
   const handle = $.NSFileHandle.fileHandleForUpdatingAtPath(path);
   if (handle.isNil()) throw new Changed();
   const now = lstat(path);
-  if (!now || now.type !== 'NSFileTypeRegular' || now.inode !== file.stat.inode || utf8(handle.readDataToEndOfFile) !== file.raw) {
+  const data = handle.readDataToEndOfFile;
+  if (!now || now.type !== 'NSFileTypeRegular' || now.inode !== file.stat.inode || utf8(data) !== file.raw) {
     handle.closeFile;
     throw new Changed();
   }
+  file.data = data;
   return handle;
+}
+
+// Replaces everything in the open file with `data`. Throws (an Objective-C
+// exception) when the write fails; hooks_js (agents.sh) ignores SIGXFSZ for this, so going
+// over a file-size limit throws too instead of killing the process mid-write.
+function overwrite(handle, data) {
+  handle.seekToFileOffset(0);
+  handle.writeData(data);
+  handle.truncateFileAtOffset(data.length);
+  handle.synchronizeFile;
+}
+
+// A copy of `data` next to `path`, mode 0600, never over an existing file: one
+// left there means an earlier write failed and couldn't be undone.
+function backup(path, data) {
+  const bak = `${path}.agent-awake-bak`;
+  if (lstat(bak)) fail(`${bak} is left from an earlier failed write; check ${path} against it, then delete it`);
+  // 2 = NSDataWritingWithoutOverwriting (O_CREAT | O_EXCL). Created empty and
+  // restricted before the content goes in.
+  if (!$.NSData.data.writeToFileOptionsError(bak, 2, null)) fail(`can't create ${bak}; ${path} left unchanged`);
+  fm.setAttributesOfItemAtPathError($({ NSFilePosixPermissions: 0o600 }), bak, null);
+  const handle = $.NSFileHandle.fileHandleForUpdatingAtPath(bak);
+  try {
+    if (handle.isNil()) throw new Error();
+    overwrite(handle, data);
+  } catch (e) {
+    fm.removeItemAtPathError(bak, null);
+    fail(`can't write ${bak}; ${path} left unchanged`);
+  } finally {
+    if (!handle.isNil()) handle.closeFile;
+  }
+  return bak;
 }
 
 function writeJson(path, data, file, strict) {
   const text = bytes(JSON.stringify(data, null, 2) + '\n');
   if (file.stat) {
     const handle = reopen(path, file);
-    handle.seekToFileOffset(0);
-    handle.writeData(text);
-    handle.truncateFileAtOffset(text.length);
-    handle.closeFile;
+    let bak;
+    try {
+      bak = backup(path, file.data);
+      overwrite(handle, text);
+    } catch (e) {
+      if (!bak) throw e;
+      // The original fits: the file held it a moment ago.
+      try {
+        overwrite(handle, file.data);
+      } catch (_) {
+        fail(`can't write ${path} (${e.message}), nor restore it; its original content is in ${bak}`);
+      }
+      fm.removeItemAtPathError(bak, null);
+      fail(`can't write ${path} (${e.message}); left unchanged`);
+    } finally {
+      handle.closeFile;
+    }
+    fm.removeItemAtPathError(bak, null);
     return;
   }
   if (!strict) fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError($(path).stringByDeletingLastPathComponent, true, $(), null);
