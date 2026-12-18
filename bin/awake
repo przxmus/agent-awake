@@ -190,21 +190,32 @@ turn_ended() {
 }
 
 # Hook agent profiles created after the install: T3 Code makes a new Antigravity
-# profile for every Antigravity instance you add. Never fails the sweep.
+# profile for every Antigravity instance you add. Never fails the sweep, and gives
+# up after AWAKE_SYNC_TIMEOUT seconds, so a stuck file can't hold up the next one.
 sync_hooks() {
+  local pid watchdog
   (
     ROOT=$(repo_root)
     BIN="$ROOT/bin/awake"
     # shellcheck source=scripts/agents.sh
     . "$ROOT/scripts/agents.sh"
     sync_t3_antigravity
-  ) >/dev/null 2>&1
+  ) >/dev/null 2>&1 &
+  pid=$!
+  (
+    sleep "${AWAKE_SYNC_TIMEOUT:-20}"
+    pkill -TERM -P "$pid" 2>/dev/null
+    kill -TERM "$pid" 2>/dev/null
+  ) >/dev/null 2>&1 &
+  watchdog=$!
+  wait "$pid" 2>/dev/null
+  kill "$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
   return 0
 }
 
 cmd_sweep() {
   local f id pid now mtime transcript
-  sync_hooks
   now=$(date +%s)
   lock_mutex
   for f in "$LOCKS"/*; do
@@ -226,6 +237,11 @@ cmd_sweep() {
     fi
   done
   apply
+  # Locks and pmset first: the hooks sync touches agent files and must not delay
+  # them. The mutex is freed before it, so hooks aren't held up either.
+  rmdir "$MUTEX" 2>/dev/null
+  trap - EXIT
+  sync_hooks
 }
 
 # Hold a lock while a command runs, for agents without hooks (Warp) or any long job.

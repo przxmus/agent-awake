@@ -317,6 +317,9 @@ check "t3 install leaves a profile without config alone" 0 \
 setup t3-sweep 0
 mkdir -p "$t3_profiles/ccc/config"
 "$AWAKE" sweep
+check "sweep doesn't sync T3 profiles before the install" 0 "$([ -e "$t3_profiles/ccc/config/hooks.json" ] && echo 1 || echo 0)"
+t3_agents t3_save_home
+"$AWAKE" sweep
 check "sweep hooks a T3 profile added after the install" 2 "$(grep -c 'hook antigravity' "$t3_profiles/ccc/config/hooks.json")"
 "$AWAKE" sweep
 check "sweep doesn't add the hooks twice" 2 "$(grep -c 'hook antigravity' "$t3_profiles/ccc/config/hooks.json")"
@@ -499,6 +502,157 @@ check "remove keeps an empty hooks map it didn't empty" '{"hooks":{}}' "$(cat "$
 hj add antigravity "$cfg" "$AWAKE"
 hj remove antigravity "$cfg" ""
 check "remove still drops what it emptied" '{"hooks":{}}' "$(tr -d ' \n' <"$cfg")"
+
+# --- T3 Code review regressions --------------------------------------------
+
+# A fresh T3 Code home with profiles p1..pN, each with a config dir.
+t3_fresh() {
+  export T3CODE_HOME="$WORK/t3-$1"
+  t3_profiles="$T3CODE_HOME/userdata/providers/antigravity"
+  rm -rf "$T3CODE_HOME"
+  shift
+  for p in "$@"; do mkdir -p "$t3_profiles/$p/config"; done
+}
+hooked() { grep -c 'hook antigravity' "$1" 2>/dev/null; }
+
+# Symlinks: never followed or replaced in T3 Code profiles.
+setup t3-symlink 0
+t3_fresh symlink link dangling linkdir plain
+secret="$WORK/secret.json"
+echo '{"secret":true}' >"$secret" && chmod 600 "$secret"
+ln -s "$secret" "$t3_profiles/link/config/hooks.json"
+ln -s "$WORK/nowhere.json" "$t3_profiles/dangling/config/hooks.json"
+rm -rf "$t3_profiles/linkdir/config" && mkdir -p "$WORK/elsewhere" && ln -s "$WORK/elsewhere" "$t3_profiles/linkdir/config"
+echo '{}' >"$t3_profiles/plain/config/hooks.json" && chmod 600 "$t3_profiles/plain/config/hooks.json"
+out=$(t3_agents agent_install t3-antigravity)
+check "t3 symlinked hooks.json stays a symlink" 1 "$(is_link "$t3_profiles/link/config/hooks.json")"
+check "t3 symlink target is untouched" '{"secret":true}' "$(cat "$secret")"
+check "t3 symlink target keeps its mode" 600 "$(stat -f %Lp "$secret")"
+check "t3 dangling symlink stays dangling" "1 0" \
+  "$(is_link "$t3_profiles/dangling/config/hooks.json") $(exists "$WORK/nowhere.json")"
+check "t3 symlinked config dir is skipped" 0 "$(exists "$WORK/elsewhere/hooks.json")"
+check "t3 symlinks are reported as skipped" 3 "$(printf '%s\n' "$out" | grep -c 'skipped:.*symlink')"
+check "t3 regular file is hooked" 2 "$(hooked "$t3_profiles/plain/config/hooks.json")"
+check "t3 regular file keeps its mode" 600 "$(stat -f %Lp "$t3_profiles/plain/config/hooks.json")"
+t3_agents agent_uninstall t3-antigravity >/dev/null
+check "t3 uninstall leaves symlinks alone" "1 1 $(cat "$secret")" \
+  "$(is_link "$t3_profiles/link/config/hooks.json") $(is_link "$t3_profiles/dangling/config/hooks.json") {\"secret\":true}"
+# Special files: a FIFO is never opened, and the sweep handles locks first.
+setup t3-fifo 0
+t3_fresh fifo fifo ok
+mkfifo "$t3_profiles/fifo/config/hooks.json"
+t3_agents t3_save_home
+"$AWAKE" on gone 99999999
+start=$(date +%s)
+AWAKE_SYNC_TIMEOUT=5 "$AWAKE" sweep
+check "sweep with a FIFO hooks.json doesn't hang" 1 "$([ $(($(date +%s) - start)) -lt 4 ] && echo 1 || echo 0)"
+check "sweep with a FIFO still drops stale locks" 0 "$(lock_count)"
+check "sweep with a FIFO still restores sleep" 0 "$(sleep_state)"
+check "sweep with a FIFO hooks the other profiles" 2 "$(hooked "$t3_profiles/ok/config/hooks.json")"
+check "FIFO stays a FIFO" 1 "$([ -p "$t3_profiles/fifo/config/hooks.json" ] && echo 1 || echo 0)"
+
+# A stuck hooks sync is cut off and never delays lock cleanup or pmset.
+mkdir -p "$WORK/slowbin"
+printf '#!/bin/bash\nexec sleep 31\n' >"$WORK/slowbin/osascript" && chmod +x "$WORK/slowbin/osascript"
+setup t3-hang 0
+t3_agents t3_save_home
+"$AWAKE" on gone 99999999
+start=$(date +%s)
+PATH="$WORK/slowbin:$PATH" AWAKE_SYNC_TIMEOUT=1 "$AWAKE" sweep
+check "a stuck hooks sync is cut off" 1 "$([ $(($(date +%s) - start)) -lt 5 ] && echo 1 || echo 0)"
+check "a stuck hooks sync doesn't keep stale locks" "0 0" "$(lock_count) $(sleep_state)"
+check "a stuck hooks sync frees the hooks lock" 0 "$(exists "$AWAKE_HOME/.hooks-lock")"
+check "a stuck hooks sync leaves no process behind" 0 "$(pgrep -f 'sleep 31' | wc -l | tr -d ' ')"
+
+# Hooks lock: awake's writers take turns; the sweep skips a round instead of waiting.
+setup t3-lock 0
+t3_fresh lock a
+t3_agents t3_save_home
+sleep 30 &
+holder=$!
+mkdir "$AWAKE_HOME/.hooks-lock" && echo "$holder" >"$AWAKE_HOME/.hooks-lock/pid"
+"$AWAKE" sweep
+check "sweep skips profiles while another writer holds the lock" 0 "$(exists "$t3_profiles/a/config/hooks.json")"
+check "sweep leaves another writer's lock alone" 1 "$(exists "$AWAKE_HOME/.hooks-lock")"
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+"$AWAKE" sweep
+check "a lock whose owner died is taken over" 2 "$(hooked "$t3_profiles/a/config/hooks.json")"
+check "sweep frees the hooks lock" 0 "$(exists "$AWAKE_HOME/.hooks-lock")"
+# Uninstall waits for a writer that holds the lock, then removes the hooks.
+mkdir "$AWAKE_HOME/.hooks-lock" && echo $$ >"$AWAKE_HOME/.hooks-lock/pid"
+(sleep 1 && rm -rf "$AWAKE_HOME/.hooks-lock") &
+t3_agents agent_uninstall t3-antigravity >/dev/null
+check "uninstall waits for the lock, then removes the hooks" 0 "$(exists "$t3_profiles/a/config/hooks.json")"
+wait
+# A sweep after the uninstall (launchd job not stopped yet) adds nothing back.
+"$AWAKE" sweep
+check "sweep after uninstall doesn't add the hooks back" 0 "$(exists "$t3_profiles/a/config/hooks.json")"
+
+# A custom T3CODE_HOME is saved, so launchd's sweep and a later uninstall find it.
+setup t3-custom-home 0
+t3_fresh custom one
+custom="$T3CODE_HOME"
+t3_agents agent_install t3-antigravity >/dev/null
+check "install saves the T3 Code home" "$custom" "$(cat "$AWAKE_HOME/t3code-home")"
+mkdir -p "$t3_profiles/two/config"
+(unset T3CODE_HOME; HOME="$WORK/t3home" "$AWAKE" sweep)
+check "sweep without T3CODE_HOME uses the saved home" 2 "$(hooked "$t3_profiles/two/config/hooks.json")"
+(unset T3CODE_HOME; t3_agents agent_uninstall t3-antigravity >/dev/null)
+check "uninstall without T3CODE_HOME uses the saved home" "0 0" \
+  "$(exists "$t3_profiles/one/config/hooks.json") $(exists "$t3_profiles/two/config/hooks.json")"
+check "uninstall stops the sweep's sync" "0 $custom" \
+  "$(exists "$AWAKE_HOME/t3code-home") $(cat "$AWAKE_HOME/t3code-home.removed")"
+check "the T3 Code home stays known for a retry" "$custom" "$(unset T3CODE_HOME; t3_agents t3_home)"
+
+# "Already hooked" means both exact handlers, not a matching substring.
+setup t3-exact 0
+t3_fresh exact foreign stale hooked
+t3_agents t3_save_home
+cat >"$t3_profiles/foreign/config/hooks.json" <<'JSON'
+{"mine":{"PreInvocation":[{"command":"echo hook antigravity on"}]}}
+JSON
+printf '{"agent-awake":{"PreInvocation":[{"type":"command","command":"%s","timeout":5}]}}\n' \
+  "'$AWAKE' hook antigravity on || true" >"$t3_profiles/stale/config/hooks.json"
+"$AWAKE" sweep
+check "sweep hooks a file with a lookalike foreign command" "3 1" \
+  "$(hooked "$t3_profiles/foreign/config/hooks.json") $(grep -c 'echo hook antigravity on' "$t3_profiles/foreign/config/hooks.json")"
+check "sweep adds the missing Stop handler" 1 "$(grep -c "hook antigravity off" "$t3_profiles/stale/config/hooks.json")"
+check "sweep keeps one PreInvocation handler" 1 "$(grep -c "hook antigravity on" "$t3_profiles/stale/config/hooks.json")"
+f="$t3_profiles/hooked/config/hooks.json"
+touch -t 202001010000 "$f"
+before=$(stat -f '%i %m' "$f")
+"$AWAKE" sweep
+t3_agents agent_install t3-antigravity >/dev/null
+check "a hooked file is not rewritten" "$before" "$(stat -f '%i %m' "$f")"
+
+# Failures: every profile is tried, failed paths are listed, the status is non-zero.
+setup t3-failures 0
+t3_fresh failures bad good
+printf '{"broken": ' >"$t3_profiles/bad/config/hooks.json"
+status=0
+out=$(t3_agents agent_install t3-antigravity 2>/dev/null) || status=$?
+check "t3 install fails if a profile fails" 1 "$([ "$status" -ne 0 ] && echo 1 || echo 0)"
+check "t3 install lists the failed path" 1 "$(printf '%s\n' "$out" | grep -c "failed: $t3_profiles/bad/config/hooks.json")"
+check "t3 install still hooks the other profiles" 2 "$(hooked "$t3_profiles/good/config/hooks.json")"
+check "t3 install leaves the bad file as it was" '{"broken": ' "$(cat "$t3_profiles/bad/config/hooks.json")"
+"$AWAKE" sweep
+check "sweep with a bad profile still exits 0" 0 "$?"
+status=0
+out=$(t3_agents agent_uninstall t3-antigravity 2>/dev/null) || status=$?
+check "t3 uninstall fails if a profile fails" 1 "$([ "$status" -ne 0 ] && echo 1 || echo 0)"
+check "t3 uninstall still cleans the other profiles" 0 "$(exists "$t3_profiles/good/config/hooks.json")"
+
+# Uninstall keeps settings it didn't write, even under our hook's name.
+setup t3-foreign-settings 0
+t3_fresh settings enabled emptystop
+echo '{"agent-awake":{"enabled":false}}' >"$t3_profiles/enabled/config/hooks.json"
+echo '{"agent-awake":{"Stop":[]}}' >"$t3_profiles/emptystop/config/hooks.json"
+t3_agents agent_uninstall t3-antigravity >/dev/null
+check "uninstall keeps a file with only our hook's enabled flag" '{"agent-awake":{"enabled":false}}' \
+  "$(cat "$t3_profiles/enabled/config/hooks.json")"
+check "uninstall keeps an empty list it didn't empty" '{"agent-awake":{"Stop":[]}}' \
+  "$(cat "$t3_profiles/emptystop/config/hooks.json")"
 
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

@@ -84,9 +84,60 @@ hooks_js() {
   osascript -l JavaScript "$ROOT/scripts/hooks.js" "$@"
 }
 
-# T3 Code's data directory (T3 Code reads the same variable).
+# awake's state directory (bin/awake uses the same default).
+awake_home() {
+  echo "${AWAKE_HOME:-$HOME/.agent-awake}"
+}
+
+# The T3 Code data directory the install found, kept for the sweep and the
+# uninstall (launchd and a fresh shell don't carry T3CODE_HOME). While this file
+# exists, the sweep hooks new T3 Code profiles. The uninstall renames it to
+# <file>.removed, which stops the sweep but still tells a retry where to look.
+t3_state_file() {
+  echo "$(awake_home)/t3code-home"
+}
+
+# T3 Code's data directory: T3CODE_HOME (T3 Code reads the same variable), else
+# the one saved at install, else ~/.t3.
 t3_home() {
-  echo "${T3CODE_HOME:-$HOME/.t3}"
+  local saved="" f
+  if [ -n "${T3CODE_HOME:-}" ]; then
+    echo "$T3CODE_HOME"
+    return
+  fi
+  for f in "$(t3_state_file)" "$(t3_state_file).removed"; do
+    [ -f "$f" ] && saved=$(head -n 1 "$f" 2>/dev/null) && [ -n "$saved" ] && break
+  done
+  echo "${saved:-$HOME/.t3}"
+}
+
+# Serializes awake's own writes to T3 Code's hooks files (install, uninstall,
+# sweep). A directory, created atomically like bin/awake's mutex, holding the
+# owner's pid; a lock whose owner is gone is taken over.
+# hooks_lock [TRIES]: tries every 0.1s, 100 times by default; 1 means don't wait.
+hooks_lock() {
+  local lock tries=${1:-100} i=0 owner
+  lock="$(awake_home)/.hooks-lock"
+  mkdir -p "$(awake_home)"
+  until mkdir "$lock" 2>/dev/null; do
+    owner=$(cat "$lock/pid" 2>/dev/null)
+    # Owner gone, or died before writing its pid (lock older than 30s).
+    if { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; } ||
+      { [ -z "$owner" ] && [ -d "$lock" ] && [ $(($(date +%s) - $(stat -f %m "$lock" 2>/dev/null || date +%s))) -gt 30 ]; }; then
+      rm -rf "$lock"
+      continue
+    fi
+    i=$((i + 1))
+    [ "$i" -ge "$tries" ] && return 1
+    sleep 0.1
+  done
+  # The pid of this (sub)shell; $$ would be the parent script's. bash 3.2 has no
+  # $BASHPID.
+  sh -c 'echo $PPID' >"$lock/pid"
+}
+
+hooks_unlock() {
+  rm -rf "$(awake_home)/.hooks-lock"
 }
 
 # T3 Code runs Antigravity as `agy acp --gemini-dir <profile>`, with one profile per
@@ -103,29 +154,76 @@ t3_antigravity_profiles() {
   return 0
 }
 
-install_t3_antigravity() {
-  local p
-  t3_antigravity_profiles | while IFS= read -r p; do
-    hooks_js add antigravity "$p/config/hooks.json" "$BIN"
+# t3_antigravity_each add|remove BIN: run hooks.js on every profile. Symlinks and
+# special files are skipped with a warning: awake writes only regular files it
+# owns the path of, and never reads a FIFO (it would block). Every profile is
+# tried; returns 1 and lists the paths if any failed.
+t3_antigravity_each() {
+  local mode=$1 bin=$2 p f failed="" profiles
+  profiles=$(t3_antigravity_profiles)
+  local IFS='
+'
+  for p in $profiles; do
+    f="$p/config/hooks.json"
+    if [ -L "$p" ] || [ -L "$p/config" ] || [ -L "$f" ]; then
+      echo "    skipped: $f (symlink; awake only edits regular files)"
+      continue
+    fi
+    if [ -e "$f" ] && [ ! -f "$f" ]; then
+      echo "    skipped: $f (not a regular file)"
+      continue
+    fi
+    hooks_js "$mode" antigravity "$f" "$bin" strict || failed="$failed$f$IFS"
   done
+  [ -z "$failed" ] && return 0
+  for f in $failed; do echo "    failed: $f"; done
+  return 1
 }
 
+# Save the T3 Code home and turn on the sweep's sync, also before T3 Code (or its
+# first Antigravity profile) exists. Run by install.sh.
+t3_save_home() {
+  mkdir -p "$(awake_home)" && t3_home >"$(t3_state_file).tmp" && mv "$(t3_state_file).tmp" "$(t3_state_file)" &&
+    rm -f "$(t3_state_file).removed"
+}
+
+install_t3_antigravity() {
+  local status=0
+  hooks_lock || { echo "    failed: another awake process holds $(awake_home)/.hooks-lock"; return 1; }
+  t3_save_home
+  t3_antigravity_each add "$BIN" || status=1
+  hooks_unlock
+  return "$status"
+}
+
+# Called by uninstall.sh after the sweep is stopped. Under the lock, so a sweep
+# that was already running finishes first; removing the state file then keeps a
+# late one from adding the hooks back.
 remove_t3_antigravity() {
-  local p
-  t3_antigravity_profiles | while IFS= read -r p; do
-    hooks_js remove antigravity "$p/config/hooks.json" ""
-  done
+  local status=0
+  hooks_lock || { echo "    failed: another awake process holds $(awake_home)/.hooks-lock"; return 1; }
+  [ -f "$(t3_state_file)" ] && mv -f "$(t3_state_file)" "$(t3_state_file).removed"
+  t3_antigravity_each remove "" || status=1
+  hooks_unlock
+  return "$status"
 }
 
 # Hook T3 Code Antigravity profiles added since the install. Run by `awake sweep`,
-# so a new Antigravity instance in T3 Code is covered within a minute. Only touches
-# profiles that have no awake hook yet.
+# so a new Antigravity instance in T3 Code is covered within a minute. hooks.js
+# leaves a file that already has exactly awake's hooks untouched. Skips this round
+# if another awake process is writing, and does nothing unless installed.
 sync_t3_antigravity() {
-  local p
-  t3_antigravity_profiles | while IFS= read -r p; do
-    grep -q "hook antigravity on" "$p/config/hooks.json" 2>/dev/null && continue
-    hooks_js add antigravity "$p/config/hooks.json" "$BIN"
-  done
+  [ -f "$(t3_state_file)" ] || return 0
+  hooks_lock 1 || return 0
+  # The sweep kills a sync that takes too long; free the lock then too.
+  trap hooks_unlock EXIT
+  trap 'exit 143' TERM
+  # Re-checked under the lock: an uninstall may have finished meanwhile.
+  if [ -f "$(t3_state_file)" ]; then
+    t3_antigravity_each add "$BIN"
+  fi
+  hooks_unlock
+  trap - EXIT TERM
 }
 
 # Copy a plugin template into place with the awake path filled in. Leaves a file

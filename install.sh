@@ -64,6 +64,23 @@ else
   echo "    wrote $SUDOERS"
 fi
 
+# Stop the old sweep while the hooks are written: it edits T3 Code's hooks files too.
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+
+# shellcheck source=scripts/agents.sh
+. "$ROOT/scripts/agents.sh"
+failed=0
+for agent in $AGENTS; do
+  if agent_present "$agent"; then
+    echo "==> hooks: $(agent_label "$agent") ($(agent_target "$agent" | sed "s#^$HOME#~#"))"
+    agent_install "$agent" || { echo "    failed; the rest of the install continues"; failed=1; }
+  else
+    echo "==> hooks: $(agent_label "$agent") not found, skipped"
+  fi
+done
+# The sweep hooks T3 Code profiles added later, in this T3 Code home.
+t3_save_home || failed=1
+
 echo "==> launchd: sweep stale locks every minute"
 xml_escape() {
   local s=${1//&/&amp;}
@@ -84,19 +101,7 @@ cat >"$PLIST" <<EOF
 </dict>
 </plist>
 EOF
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-
-# shellcheck source=scripts/agents.sh
-. "$ROOT/scripts/agents.sh"
-for agent in $AGENTS; do
-  if agent_present "$agent"; then
-    echo "==> hooks: $(agent_label "$agent") ($(agent_target "$agent" | sed "s#^$HOME#~#"))"
-    agent_install "$agent" || echo "    failed; the rest of the install continues"
-  else
-    echo "==> hooks: $(agent_label "$agent") not found, skipped"
-  fi
-done
 
 cat <<EOF
 
@@ -111,3 +116,8 @@ Done. Next steps:
 
 Update later with 'awake update', remove with 'awake uninstall'.
 EOF
+
+if [ "$failed" != 0 ]; then
+  echo "Some hooks could not be installed; see 'failed' above." >&2
+  exit 1
+fi

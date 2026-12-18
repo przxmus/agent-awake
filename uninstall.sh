@@ -7,16 +7,25 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 LABEL="local.agent-awake"
 
-# Stop the sweep first: it adds hooks to new T3 Code profiles, so it must not run
-# while the hooks are removed.
+failed=0
+
+# Stop the sweep first: it adds hooks to new T3 Code profiles. A sweep that is
+# already running is waited for below (the T3 Code removal takes the same lock).
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+  echo "Could not stop the launchd job $LABEL; run: launchctl bootout gui/$(id -u)/$LABEL" >&2
+  failed=1
+fi
 rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
 
 BIN="$ROOT/bin/awake"
 # shellcheck source=scripts/agents.sh
 . "$ROOT/scripts/agents.sh"
 for agent in $AGENTS; do
-  agent_uninstall "$agent" || echo "Could not remove the $(agent_label "$agent") hooks; remove them by hand." >&2
+  if ! agent_uninstall "$agent"; then
+    echo "Could not remove the $(agent_label "$agent") hooks; remove them by hand." >&2
+    failed=1
+  fi
 done
 
 "$ROOT/bin/awake" reset
@@ -29,6 +38,7 @@ To also remove the passwordless pmset rule:
 EOF
 
 # Drop the checkout only if the curl installer created it; a clone you made is yours.
-if [ "$ROOT" = "${AGENT_AWAKE_DIR:-$HOME/.local/share/agent-awake}" ]; then
+if [ "$failed" = 0 ] && [ "$ROOT" = "${AGENT_AWAKE_DIR:-$HOME/.local/share/agent-awake}" ]; then
   rm -rf "$ROOT"
 fi
+exit "$failed"
